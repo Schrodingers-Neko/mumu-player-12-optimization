@@ -17,7 +17,7 @@
 
 ### 脚本前置条件与结果校验
 
-所有脚本兼容 Windows PowerShell 5.1 和 PowerShell 7。请将 `mumu_common.ps1` 与脚本放在同一目录；安装位置不是默认的 `D:\Program Files\Netease\MuMu Player 12` 时，请传入 `-MumuInstallDir`。`-VmIndex` 指定 Android 15 实例。脚本会检查实例身份及连接，不猜测 ADB 端口，也不会将网桥实例回退到 NAT。
+所有脚本兼容 Windows PowerShell 5.1 和 PowerShell 7。请将 `mumu_common.ps1` 与脚本放在同一目录；安装位置不是默认的 `C:\Program Files\Netease\MuMu Player 12` 时，请传入 `-MumuInstallDir`。`-VmIndex` 指定 Android 15 实例。脚本会检查实例身份及连接，不猜测 ADB 端口，也不会将网桥实例回退到 NAT。
 
 运行去广告脚本**之前**，请先安装 HeliBoard（`helium314.keyboard/.latin.LatinIME`）。脚本会先检查、启用并设为默认输入法，再停用软件包。如果激活失败，Sogou 保持启用，并停止软件包、hosts 和 Windows 清理操作。只有去广告脚本会自动启动尚未运行的实例，启动超过 75 秒即报错；安装 APK、替换或还原桌面前，请自行启动实例。需要特权的脚本还会校验 root 权限。
 
