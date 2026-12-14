@@ -164,6 +164,12 @@ try {
         Assert-True ($preview.ExitCode -eq 0 -and $preview.StdOut.Contains($expected) -and $preview.StdOut.Contains($icon)) $preview.Output
         Assert-True ((Read-Calls $case) -eq '') 'Registration contacted the emulator.'
     }
+    Run-Test 'cold boot retries only the selected offline ADB endpoint' {
+        $case = New-TestCase 'cold-offline'
+        $connection = New-MumuConnection $case.Install 1 -Root
+        Assert-True ([IO.File]::ReadAllText((Join-Path $case.Root 'disconnected')) -eq $connection.Device) 'Wrong endpoint reconnected.'
+        Assert-True ((Read-Calls $case) -match 'id -u') 'Root was not verified after reconnecting.'
+    }
     Run-Test 'NAT uses the queried port and root is verified' {
         $case = New-TestCase
         $connection = New-MumuConnection $case.Install 1 -Root
@@ -288,6 +294,31 @@ try {
         $result = Invoke-EntryPoint $case 'restore_lawnchair.ps1'
         Assert-True ($result.ExitCode -eq 1) 'Unmount failure ignored.'
         Assert-True ((Read-Calls $case) -notmatch 'rm -rf /data/adb/modules|setprop ctl.restart|pm clear') 'Restore continued after unmount failure.'
+        Assert-True ((Read-Calls $case) -notmatch 'umount -l ') 'Non-busy error triggered lazy unmount.'
+    }
+    foreach ($entry in @('restore_lawnchair.ps1','replace_lawnchair.ps1')) {
+        Run-Test "$entry detaches a verified busy launcher and rechecks the mount" {
+            $case = New-TestCase 'busy-success'
+            Add-TestBackup $case
+            [IO.File]::WriteAllText((Join-Path $case.Root 'mounted'), '1')
+            $result = Invoke-EntryPoint $case $entry
+            Assert-True ($result.ExitCode -eq 0) $result.Output
+            $calls = Read-Calls $case
+            $normal = $calls.IndexOf("umount '/system/priv-app/Lawnchair/Lawnchair.apk'")
+            $lazy = $calls.IndexOf("umount -l '/system/priv-app/Lawnchair/Lawnchair.apk'")
+            Assert-True ($normal -ge 0 -and $lazy -gt $normal -and $calls.IndexOf('setprop ctl.restart') -gt $lazy) 'Expected ordinary unmount, lazy detach, then restart.'
+        }
+    }
+    foreach ($scenario in @('busy-failure','busy-still-mounted','foreign-launcher')) {
+        Run-Test "restore stops safely on $scenario" {
+            $case = New-TestCase $scenario
+            [IO.File]::WriteAllText((Join-Path $case.Root 'mounted'), '1')
+            $result = Invoke-EntryPoint $case 'restore_lawnchair.ps1'
+            Assert-True ($result.ExitCode -eq 1) 'Unsafe restore reported success.'
+            $calls = Read-Calls $case
+            Assert-True ($calls -notmatch 'rm -f /data/adb/post-fs-data.d|rm -rf /data/adb/modules|setprop ctl.restart|pm clear') 'Cleanup continued after failed detach.'
+            if ($scenario -eq 'foreign-launcher') { Assert-True ($calls -notmatch 'umount ') 'Foreign mount was detached.' }
+        }
     }
     Run-Test 'restoration from backup verifies bytes before deleting module' {
         $case = New-TestCase
@@ -325,6 +356,36 @@ try {
             Assert-True ([IO.File]::ReadAllText((Join-Path $adDir 'programAds.json')) -eq 'untouched') 'Host cleanup ran before keyboard readiness.'
         }
     }
+    foreach ($scenario in @('no-ksu','foreign-hosts','mount-failure','hosts-hash','hook-failure')) {
+        Run-Test "hosts $scenario prevents package and Windows cleanup" {
+            $case = New-TestCase $scenario
+            $adDir = Join-Path $env:APPDATA 'Netease\MuMuPlayer\data\ProgramAds'
+            New-Item -ItemType Directory -Path $adDir -Force | Out-Null
+            [IO.File]::WriteAllText((Join-Path $adDir 'programAds.json'), 'untouched')
+            $result = Invoke-EntryPoint $case 'mumu_debloater.ps1'
+            $calls = Read-Calls $case
+            Assert-True ($result.ExitCode -eq 1) 'Blocklist failure ignored.'
+            Assert-True ($calls -notmatch 'pm disable-user|pm uninstall') 'Package changes proceeded without the blocklist.'
+            if ($scenario -eq 'foreign-hosts') { Assert-True ($calls -notmatch 'umount |mount -o bind') 'Foreign hosts file changed.' }
+            Assert-True ([IO.File]::ReadAllText((Join-Path $adDir 'programAds.json')) -eq 'untouched') 'Windows cleanup ran despite a blocklist error.'
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $case.Root 'hosts-mount'))) 'Failed mount left active.'
+            if ($scenario -ne 'hook-failure') {
+                Assert-True ($calls -notmatch 'mv -f .*01_mumu_hosts.sh') 'Failed install published a boot hook.'
+            }
+        }
+    }
+    Run-Test 'failed hosts update rebinds the previous verified file' {
+        $case = New-TestCase 'hook-failure'
+        $dir = Join-Path $case.Root 'remote\data\adb\mumu-hosts'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $source = Join-Path $dir 'hosts'
+        $mount = Join-Path $case.Root 'hosts-mount'
+        [IO.File]::WriteAllText($source, 'original')
+        [IO.File]::WriteAllText($mount, '/data/adb/mumu-hosts/hosts')
+        $result = Invoke-EntryPoint $case 'mumu_debloater.ps1'
+        Assert-True ($result.ExitCode -eq 1 -and $result.Output -match 'Hook write failed') 'Expected failure while publishing hook.'
+        Assert-True ([IO.File]::ReadAllText($mount) -eq '/data/adb/mumu-hosts/hosts' -and [IO.File]::ReadAllText($source) -eq 'original') 'Original mount not recovered.'
+    }
     Run-Test 'successful debloating verifies state and supports reruns' {
         $case = New-TestCase
         $adDir = Join-Path $env:APPDATA 'Netease\MuMuPlayer\data\ProgramAds'
@@ -338,6 +399,17 @@ try {
         $second = Invoke-EntryPoint $case 'mumu_debloater.ps1'
         Assert-True ($second.ExitCode -eq 0 -and ([regex]::Matches((Read-Calls $case), 'pm disable-user')).Count -eq $disableCount) 'Rerun repeated package mutations.'
         Assert-True ((Get-Item -LiteralPath (Join-Path $adDir 'programAds.json')).IsReadOnly) 'Host config not locked.'
+        $source = Join-Path $case.Root 'remote\data\adb\mumu-hosts\hosts'
+        $hook = Join-Path $case.Root 'remote\data\adb\post-fs-data.d\01_mumu_hosts.sh'
+        $calls = Read-Calls $case
+        Assert-True ($calls -notmatch "cp .* /system/etc/hosts|chmod 644 /system/etc/hosts") 'Attempted a system write.'
+        Assert-True (([regex]::Matches($calls, "mount -o bind '[^']+' '/system/etc/hosts'")).Count -eq 1) 'Rerun stacked or replaced an unchanged mount.'
+        Assert-True ((Get-Content -LiteralPath $hook -Raw) -match 'mount -o bind /data/adb/mumu-hosts/hosts /system/etc/hosts') 'Boot hook missing.'
+        Assert-True ([IO.File]::ReadAllText($source) -notmatch "`r") 'Expected LF line endings.'
+        [IO.File]::AppendAllText((Join-Path $case.Repo 'hosts'), "`r`n0.0.0.0 example.invalid`r`n")
+        $update = Invoke-EntryPoint $case 'mumu_debloater.ps1'
+        Assert-True ($update.ExitCode -eq 0 -and [IO.File]::ReadAllText($source).Contains('example.invalid')) 'Changed blocklist was not mounted.'
+        Assert-True ((Read-Calls $case) -match "umount '/system/etc/hosts'") 'Previous blocklist mount was not released.'
     }
     foreach ($scenario in @('success','install-failure','install-no-success')) {
         Run-Test "APK entry point propagates $scenario" {

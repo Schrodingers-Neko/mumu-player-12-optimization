@@ -33,7 +33,7 @@ $install = Resolve-MumuInstallation -MumuInstallDir (Read-Host 'MuMu installatio
 
 ### Before making changes
 
-Install HeliBoard (`helium314.keyboard/.latin.LatinIME`) **before** running the debloater. It checks, enables and selects HeliBoard before disabling any package. If activation fails, Sogou stays enabled and package, hosts and Windows cleanup changes stop. Only the debloater automatically launches a stopped VM; it stops if startup exceeds 75 seconds. Start the instance yourself before installing an APK or replacing/restoring Lawnchair. Privileged scripts also verify root access.
+Install HeliBoard (`helium314.keyboard/.latin.LatinIME`) **before** running the debloater. It checks, enables and selects HeliBoard before disabling any package. If activation fails, Sogou stays enabled and package, hosts and Windows cleanup changes stop. Only the debloater automatically launches a stopped VM; it stops if startup exceeds 75 seconds. Start the instance yourself before installing an APK or replacing/restoring Lawnchair. Privileged scripts verify ADB root access. The blocklist and launcher replacement require KernelSU boot hooks. If the selected endpoint is offline during startup, the scripts retry it up to five attempts in total.
 
 Launcher replacement requires Java on PATH, a local `uber-apk-signer.jar`, and the **already platform-signed** `Lawnchair.15.0.0.Beta.3.0-aligned-signed.apk`. Obtain and sign it using the [optimization guide](MUMU_OPTIMIZATION_GUIDE.md). The script verifies its certificate against `platform.x509.pem` before connecting. It never signs automatically or falls back to the upstream APK.
 
@@ -46,7 +46,7 @@ Run only the command for your task in the same PowerShell session. Restoring the
 | Install the signed launcher | `.\replace_lawnchair.ps1 @vm` |
 | Restore the factory launcher | `.\restore_lawnchair.ps1 @vm` |
 
-Launcher backups are stored in `backup/vm-<index>/Lawnchair_mumu_original.apk`; restoration accepts the legacy shared backup only for VM 1. Uploaded APKs and hosts files are checksum-verified. Restoration verifies a factory APK or backup before teardown, unmounts before removing the module, and clears launcher settings/layout after restoration. These scripts do not automatically repair legacy scratch-partition corruption. Launcher success requires Android/PackageManager readiness within 90 seconds, followed by a verified HOME role and running process within 30 seconds. Failures stop subsequent steps and return exit `1`; earlier completed changes are not automatically rolled back. APK installation requires both ADB exit `0` and `Success` output. File-picker cancellation returns `0`; the batch wrapper preserves the installer exit code and filenames containing spaces, `&` and `!`.
+Launcher backups are stored in `backup/vm-<index>/Lawnchair_mumu_original.apk`; restoration accepts the legacy shared backup only for VM 1. The scripts verify uploaded APK and blocklist checksums. Restoration verifies a factory APK or backup before teardown, unmounts before removing the module, and clears launcher settings/layout after restoration. These scripts do not automatically repair legacy scratch-partition corruption. Launcher success requires Android/PackageManager readiness within 90 seconds, followed by a verified HOME role and running process within 30 seconds. Failures stop subsequent steps and return exit `1`; earlier completed changes are not automatically rolled back. APK installation requires both ADB exit `0` and `Success` output. File-picker cancellation returns `0`; the batch wrapper preserves the installer exit code and filenames containing spaces, `&` and `!`.
 
 Run the isolated, dependency-free regression checks without touching a real emulator:
 
@@ -66,7 +66,7 @@ pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\run.ps1
 | **Hypervisor Engine** | VirtualBox 7.2.4 (custom NetEase build: `nemu-vbox7`) | Headless backend managed by `nemu-vboxmanager.dll` |
 | **Installation Path** | `<MUMU_DIR>` (`$install.InstallDir`) | Android 15 device files located in `nx_device\15.0\` |
 | **VM Storage Location** | `<MUMU_DIR>\vms\MuMuPlayer-15.0-<VM_INDEX>\` | `data.vdi` (User data), `system.vdi` (Base ROM), `system-diff.vdi` |
-| **Root Capabilities** | Native KernelSU (`me.weishu.kernelsu`) & Magisk | System partition mounted read-write via overlayfs (`/mnt/scratch/upperdir`) |
+| **Root access** | ADB root and KernelSU | The blocklist and launcher use file mounts and work with the system disk set to read-only. |
 
 ---
 
@@ -159,7 +159,9 @@ Download [HeliBoard](https://github.com/HeliBorg/HeliBoard/releases) and install
 
 ## 6. Android hosts file
 
-The debloater **replaces** `/system/etc/hosts` with the repository's [blocklist](hosts) and verifies its checksum. Save custom entries first. Windows cache and configuration changes affect the current user's MuMu profile across instances. See [the full list of changes](MUMU_OPTIMIZATION_GUIDE.md#run-the-debloater).
+Leave **System disk read-only** enabled. After selecting HeliBoard, the debloater stores the [blocklist](hosts) at `/data/adb/mumu-hosts/hosts` and bind-mounts it over `/system/etc/hosts`. The KernelSU hook `/data/adb/post-fs-data.d/01_mumu_hosts.sh` reapplies it at boot. The original file stays intact and its entries are hidden while the mount is active.
+
+Merge any custom entries into [`hosts`](hosts) before running the script. Reruns verify the checksum and reuse unchanged mounts. A missing KernelSU daemon or a conflicting mount stops the script before package and Windows cleanup. See [verification and removal](MUMU_OPTIMIZATION_GUIDE.md#verify-the-hosts-blocklist-after-a-cold-boot) and [Windows profile changes](MUMU_OPTIMIZATION_GUIDE.md#run-the-debloater).
 
 ---
 
@@ -190,6 +192,12 @@ The debloater **replaces** `/system/etc/hosts` with the repository's [blocklist]
   - The home screen now features the clean, upstream Material 3 Pixel-style launcher layout.
   - Full official settings menu (Home settings, themes, icon packs, dock settings) is active and functional.
 
+### Reinstall or restore Lawnchair
+
+Run `.\restore_lawnchair.ps1 @vm` to restore the factory launcher. This clears the launcher layout and settings. The hosts blocklist remains active.
+
+Both launcher scripts check the mount source and try a normal unmount first. If Android reports `Device or resource busy`, the script checks the source again, detaches the busy mount with `umount -l` and verifies that it is gone. An unexpected mount or other unmount error stops the operation. See [launcher recovery](MUMU_OPTIMIZATION_GUIDE.md#restore-the-factory-launcher).
+
 ---
 
 ## 8. Open-Source Utility Suite (FOSS)
@@ -212,7 +220,7 @@ The following vetted open-source utilities are recommended to replace bare-bones
 * [`README_EN.md`](README_EN.md): English documentation.
 * [`MUMU_OPTIMIZATION_GUIDE.md`](MUMU_OPTIMIZATION_GUIDE.md): Complete step-by-step technical guide for reproducing the setup from scratch.
 * [`replace_lawnchair.ps1`](replace_lawnchair.ps1): Automated script that deploys official platform-signed Lawnchair 15 Beta 3 via KernelSU `post-fs-data.d` bind-mount.
-* [`restore_lawnchair.ps1`](restore_lawnchair.ps1): 1-click restore script that safely tears down the KernelSU hook and unmounts the launcher to restore factory NetEase Lawnchair.
+* [`restore_lawnchair.ps1`](restore_lawnchair.ps1): Restores the factory launcher, removes its KernelSU hook and resets the home-screen layout.
 * [`mumu_debloater.ps1`](mumu_debloater.ps1): Automated script that disables NetEase tracking, promotional stores, ad engines, and host scanners.
 * [`mumu_common.ps1`](mumu_common.ps1): Shared installation and VM resolution, checked native commands, checksum/signature verification, and keyboard/launcher readiness checks.
 * [`tests/run.ps1`](tests/run.ps1): Isolated regression checks using fake CLI, ADB and Java processes under both supported PowerShell hosts.

@@ -18,7 +18,12 @@ public static class FakeNative
     }
     static void Write(string path, string value) { Directory.CreateDirectory(Path.GetDirectoryName(path)); File.WriteAllText(path, value); }
     static bool Mounted { get { return File.Exists(Path.Combine(Root, "mounted")); } }
-    static string Actual(string path) { return Map(path == Target && Mounted ? ModuleApk : path); }
+    const string Hosts = "/system/etc/hosts";
+    static string HostsMount { get { return Path.Combine(Root, "hosts-mount"); } }
+    static string Actual(string path) {
+        if (path == Hosts && File.Exists(HostsMount)) return Map(File.ReadAllText(HostsMount));
+        return Map(path == Target && Mounted ? ModuleApk : path);
+    }
     static string Hash(string path) { using (var sha = SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(path))).Replace("-", "").ToLowerInvariant(); }
     static int Fail(string message) { Console.Error.WriteLine(message); return 7; }
     public static int Main(string[] args) {
@@ -54,9 +59,11 @@ public static class FakeNative
             Console.WriteLine("{\"index\":\"" + index + "\",\"error_code\":0,\"android_version\":\"15.0\",\"is_android_started\":" + started.ToString().ToLowerInvariant() + ",\"adb_port\":" + port + "}");
             return 0;
         }
+        if (args[0] == "disconnect") { Write(Path.Combine(Root, "disconnected"), args[1]); return 0; }
         if (args[0] == "connect") { Console.WriteLine("connected"); return 0; }
         if (args.Length < 3 || args[0] != "-s" || args[1] != (Environment.GetEnvironmentVariable("MUMU_TEST_DEVICE") ?? "127.0.0.1:23456")) return Fail("Unexpected device");
         string action = args[2];
+        if (Scenario == "cold-offline" && action == "get-state" && !File.Exists(Path.Combine(Root, "disconnected"))) return Fail("error: device offline");
         if (action == "get-state") { Console.WriteLine(Scenario == "offline" ? "offline" : "device"); return 0; }
         if (action == "root") return 0;
         if (action == "install") {
@@ -78,25 +85,45 @@ public static class FakeNative
         string cmd = args[3];
         var paths = Regex.Matches(cmd, "'([^']*)'").Cast<Match>().Select(m => m.Groups[1].Value).ToArray();
         if (cmd == "id -u") { Console.WriteLine(Scenario == "no-root" ? "2000" : "0"); return 0; }
-        if (cmd.Contains("/proc/mounts")) { Console.WriteLine(Mounted ? "MOUNTED" : "UNMOUNTED"); return 0; }
+        if (cmd.StartsWith("count=0") && cmd.Contains("/proc/mounts")) {
+            if (paths[0] == Hosts) {
+                if (Scenario == "foreign-hosts") Console.WriteLine("CONFLICT");
+                else if (!File.Exists(HostsMount)) Console.WriteLine("UNMOUNTED");
+                else Console.WriteLine(paths.Last() == File.ReadAllText(HostsMount) ? "MOUNTED" : "CONFLICT");
+            } else if (paths[0] == Target) {
+                Console.WriteLine(Scenario == "foreign-launcher" ? "CONFLICT" : Mounted ? "MOUNTED" : "UNMOUNTED");
+            } else return Fail("Unexpected mount check");
+            return 0;
+        }
         if (cmd.StartsWith("if [ -s ")) {
             string path = paths[0];
+            if (path == "/data/adb/ksud") { Console.WriteLine(Scenario == "no-ksu" ? "MISSING" : "PRESENT"); return 0; }
             bool factoryView = path.Contains("mumu_lawnchair_factory_");
             string file = factoryView ? Map(Target) : Actual(path);
             Console.WriteLine(File.Exists(file) && new FileInfo(file).Length > 0 ? "PRESENT" : "MISSING"); return 0;
         }
         if (cmd.StartsWith("sha256sum ")) {
             string path = paths.Length > 0 ? paths[0] : cmd.Substring(10);
-            Console.WriteLine((Scenario == "hash-mismatch" ? new string('0', 64) : Hash(Actual(path))) + "  " + path); return 0;
+            Console.WriteLine((Scenario == "hash-mismatch" || (Scenario == "hosts-hash" && path == Hosts) ? new string('0', 64) : Hash(Actual(path))) + "  " + path); return 0;
         }
         if (cmd.StartsWith("mkdir -p ") || cmd.StartsWith("touch ") || cmd.StartsWith("chmod ") || cmd.StartsWith("chown ") || cmd.StartsWith("rmdir ")) return 0;
         if (cmd.StartsWith("mount -o bind /system/priv-app/Lawnchair ")) return 0;
         if (cmd.StartsWith("mount -o bind ")) {
             if (Scenario == "mount-failure") return Fail("Mount failed");
+            if (paths[1] == Hosts) {
+                if (File.Exists(HostsMount)) return Fail("Stacked hosts mount");
+                Write(HostsMount, paths[0]); return 0;
+            }
             Write(Path.Combine(Root, "mounted"), "1"); return 0;
         }
         if (cmd.StartsWith("umount ")) {
+            if (paths[0] == Hosts) { File.Delete(HostsMount); return 0; }
             if (paths[0] == Target) {
+                if (Scenario.StartsWith("busy-")) {
+                    if (!cmd.StartsWith("umount -l ")) return Fail("Device or resource busy");
+                    if (Scenario == "busy-failure") return Fail("Detach failed");
+                    if (Scenario == "busy-still-mounted") return 0;
+                }
                 if (Scenario == "unmount-failure") return Fail("Unmount failed");
                 File.Delete(Path.Combine(Root, "mounted"));
             }
@@ -107,7 +134,19 @@ public static class FakeNative
             string destination = paths.Length > 1 ? paths[1] : cmd.Substring(cmd.LastIndexOf(' ') + 1);
             Directory.CreateDirectory(Path.GetDirectoryName(Map(destination))); File.Copy(Map(paths[0]), Map(destination), true); return 0;
         }
-        if (cmd.StartsWith("cat > ")) return 0;
+        if (cmd.StartsWith("cat > ")) {
+            if (cmd.StartsWith("cat > '/data/adb/mumu-hosts/")) Write(Map(paths[0]), cmd);
+            return 0;
+        }
+        if (cmd.StartsWith("mv -f ")) {
+            if (Scenario == "hook-failure" && paths[1].EndsWith("01_mumu_hosts.sh")) return Fail("Hook write failed");
+            string dest = Map(paths[1]);
+            Directory.CreateDirectory(Path.GetDirectoryName(dest));
+            if (File.Exists(dest)) File.Delete(dest);
+            File.Move(Map(paths[0]), dest);
+            if (File.Exists(HostsMount) && File.ReadAllText(HostsMount) == paths[0]) Write(HostsMount, paths[1]);
+            return 0;
+        }
         if (cmd.StartsWith("rm -f ") || cmd.StartsWith("rm -rf ")) return 0;
         if (cmd == "pidof system_server") { Console.WriteLine(File.Exists(Path.Combine(Root, "restarted")) && Scenario != "restart-ignored" ? "102" : "101"); return 0; }
         if (cmd == "setprop ctl.restart zygote") { Write(Path.Combine(Root, "restarted"), "1"); return 0; }

@@ -13,10 +13,11 @@ try {
     $target = '/system/priv-app/Lawnchair/Lawnchair.apk'
     $module = '/data/adb/modules/lawnchair'
     $moduleApk = "$module/system/priv-app/Lawnchair/Lawnchair.apk"
+    $wasMounted = Test-MumuLauncherMount $connection
     $backupDir = Join-Path $PSScriptRoot "backup\vm-$VmIndex"
     $backupApk = Join-Path $backupDir 'Lawnchair_mumu_original.apk'
     if (-not (Test-Path -LiteralPath $backupApk -PathType Leaf)) {
-        if (Test-MumuLauncherMount $connection) { throw 'Launcher is already mounted, but this VM has no original backup. Restore the factory launcher before creating a backup.' }
+        if ($wasMounted) { throw 'Launcher is already mounted, but this VM has no original backup. Restore the factory launcher before creating a backup.' }
         if (-not (Test-MumuFile $connection $target)) { throw 'Factory Lawnchair APK is missing.' }
         New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
         $partialBackup = "$backupApk.partial"
@@ -31,18 +32,19 @@ try {
         }
     }
     if ((Get-Item -LiteralPath $backupApk).Length -eq 0) { throw 'Original launcher backup is empty.' }
+    $nextApk = "$moduleApk." + [guid]::NewGuid().ToString('N')
     $staging = '/data/local/tmp/mumu_lawnchair_' + [guid]::NewGuid().ToString('N') + '.apk'
     try {
         Send-MumuVerifiedFile $connection $SignedApkPath $staging
         Invoke-MumuShell $connection "mkdir -p '$module/system/priv-app/Lawnchair' /data/adb/post-fs-data.d" | Out-Null
         # Own the mount explicitly; avoid a second KernelSU automatic mount.
         Invoke-MumuShell $connection "touch '$module/skip_mount'" | Out-Null
+        # Publish a fresh inode. A detached copy may still be in use by Android.
+        Invoke-MumuShell $connection "cp '$staging' '$nextApk' && chmod 644 '$nextApk'" | Out-Null
         if (Test-MumuLauncherMount $connection) {
-            Invoke-MumuShell $connection "umount '$target'" | Out-Null
-            if (Test-MumuLauncherMount $connection) { throw 'Previous launcher mount is still active.' }
+            Dismount-MumuFile $connection $target $moduleApk
         }
-        Invoke-MumuShell $connection "cp '$staging' '$moduleApk'" | Out-Null
-        Invoke-MumuShell $connection "chmod 644 '$moduleApk'" | Out-Null
+        Invoke-MumuShell $connection "mv -f '$nextApk' '$moduleApk'" | Out-Null
         Invoke-MumuShell $connection "chown -R root:root '$module'" | Out-Null
         $properties = @'
 id=lawnchair
@@ -63,7 +65,7 @@ description=Platform-signed launcher using an explicit boot bind mount
         Invoke-MumuShell $connection "cat > /data/adb/post-fs-data.d/00_lawnchair.sh <<'MUMU_EOF'`n$hook`nMUMU_EOF" | Out-Null
         Invoke-MumuShell $connection 'chmod 755 /data/adb/post-fs-data.d/00_lawnchair.sh' | Out-Null
     } finally {
-        Invoke-MumuShell $connection "rm -f '$staging'" -AllowFailure | Out-Null
+        Invoke-MumuShell $connection "rm -f '$staging' '$nextApk'" -AllowFailure | Out-Null
     }
     Invoke-MumuShell $connection 'rm -rf /data/system/package_cache/*' | Out-Null
     Complete-MumuLauncherRestart $connection

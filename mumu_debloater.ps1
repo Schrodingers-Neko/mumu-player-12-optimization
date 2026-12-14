@@ -4,10 +4,69 @@ param(
     [ValidateNotNullOrEmpty()][string]$MumuInstallDir
 )
 $ErrorActionPreference = 'Stop'
+
+function Install-MumuHosts {
+    param($Connection)
+    $target = '/system/etc/hosts'
+    $dir = '/data/adb/mumu-hosts'
+    $source = "$dir/hosts"
+    $hook = '/data/adb/post-fs-data.d/01_mumu_hosts.sh'
+    $id = [guid]::NewGuid().ToString('N')
+    $stage = "$dir/hosts-$id"
+    $newHook = "$dir/hook-$id"
+    $mounted = Test-MumuManagedMount $Connection $target $source
+    if (-not (Test-MumuFile $Connection '/data/adb/ksud')) { throw 'The hosts blocklist requires KernelSU boot hooks.' }
+    $tmp = [IO.Path]::GetTempFileName()
+    try {
+        $text = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'hosts') -Raw -Encoding UTF8) -replace "`r`n", "`n"
+        [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding($false)))
+        $expected = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
+        Invoke-MumuShell $Connection "mkdir -p '$dir' /data/adb/post-fs-data.d && chmod 700 '$dir'" | Out-Null
+        $bootScript = @'
+#!/system/bin/sh
+set -e
+[ -s /data/adb/mumu-hosts/hosts ]
+if grep -q ' /system/etc/hosts ' /proc/mounts; then exit 0; fi
+mount -o bind /data/adb/mumu-hosts/hosts /system/etc/hosts
+'@
+        Invoke-MumuShell $Connection "cat > '$newHook' <<'MUMU_EOF'`n$bootScript`nMUMU_EOF" | Out-Null
+        Invoke-MumuShell $Connection "chmod 755 '$newHook' && sh -n '$newHook'" | Out-Null
+
+        $publishHook = "mv -f '$newHook' '$hook' && test -x '$hook'"
+        if ($mounted -and ((Invoke-MumuShell $Connection "sha256sum '$target'").StdOut -split '\s+')[0] -eq $expected) {
+            # Refresh the boot hook without stacking another mount.
+            Invoke-MumuShell $Connection $publishHook | Out-Null
+            return
+        }
+        Send-MumuVerifiedFile $Connection $tmp $stage
+        Invoke-MumuShell $Connection "chmod 644 '$stage' && chcon u:object_r:system_file:s0 '$stage'" | Out-Null
+        if ($mounted) { Dismount-MumuFile $Connection $target $source }
+        try {
+            # Check the new bind before replacing the last working boot source.
+            Invoke-MumuShell $Connection "mount -o bind '$stage' '$target'" | Out-Null
+            if (-not (Test-MumuManagedMount $Connection $target $stage)) { throw 'Hosts mount missing.' }
+            if (((Invoke-MumuShell $Connection "sha256sum '$target'").StdOut -split '\s+')[0] -ne $expected) {
+                throw 'Mounted hosts checksum mismatch.'
+            }
+            Invoke-MumuShell $Connection $publishHook | Out-Null
+            Invoke-MumuShell $Connection "mv -f '$stage' '$source'" | Out-Null
+        } catch {
+            if (Test-MumuManagedMount $Connection $target $stage) { Dismount-MumuFile $Connection $target $stage }
+            if ($mounted) { Invoke-MumuShell $Connection "mount -o bind '$source' '$target'" | Out-Null }
+            throw
+        }
+        if (-not (Test-MumuManagedMount $Connection $target $source)) { throw 'Hosts mount verification failed.' }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force
+        Invoke-MumuShell $Connection "rm -f '$stage' '$newHook'" -AllowFailure | Out-Null
+    }
+}
+
 try {
     . (Join-Path $PSScriptRoot 'mumu_common.ps1')
     $connection = New-MumuConnection -MumuInstallDir $MumuInstallDir -VmIndex $VmIndex -Launch -Root
     Enable-MumuHeliBoard $connection
+    Install-MumuHosts $connection
     $googleInstaller = 'com.nemu.googleinstaller'
     if (Test-MumuPackage $connection $googleInstaller) {
         # Uninstall for user 0, keeping the system APK recoverable.
@@ -24,20 +83,6 @@ try {
         Invoke-MumuShell $connection "am force-stop $package" | Out-Null
         Invoke-MumuShell $connection "pm disable-user --user 0 $package" | Out-Null
         if (-not (Test-MumuPackage $connection $package -Disabled)) { throw "Could not verify that $package is disabled." }
-    }
-    $tmpHosts = [IO.Path]::GetTempFileName()
-    $remoteHosts = '/data/local/tmp/mumu_hosts_' + [guid]::NewGuid().ToString('N')
-    try {
-        $hostsText = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'hosts') -Raw) -replace "`r`n", "`n"
-        [IO.File]::WriteAllText($tmpHosts, $hostsText, (New-Object Text.UTF8Encoding($false)))
-        Send-MumuVerifiedFile $connection $tmpHosts $remoteHosts
-        Invoke-MumuShell $connection "cp '$remoteHosts' /system/etc/hosts" | Out-Null
-        Invoke-MumuShell $connection 'chmod 644 /system/etc/hosts' | Out-Null
-        $hostsHash = Invoke-MumuShell $connection 'sha256sum /system/etc/hosts'
-        if (($hostsHash.StdOut -split '\s+')[0] -ne (Get-FileHash -LiteralPath $tmpHosts -Algorithm SHA256).Hash) { throw 'Could not verify the installed hosts blocklist.' }
-    } finally {
-        Remove-Item -LiteralPath $tmpHosts -Force
-        Invoke-MumuShell $connection "rm -f '$remoteHosts'" -AllowFailure | Out-Null
     }
     $adsDir = Join-Path $env:APPDATA 'Netease\MuMuPlayer\data\ProgramAds'
     $advertisementDir = Join-Path $adsDir 'advertisement'

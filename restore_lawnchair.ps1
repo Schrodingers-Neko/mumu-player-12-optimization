@@ -36,8 +36,7 @@ try {
     try {
         if (-not $factoryAvailable) { Send-MumuVerifiedFile $connection $backupApk $staging }
         if ($wasMounted) {
-            Invoke-MumuShell $connection "umount '$target'" | Out-Null
-            if (Test-MumuLauncherMount $connection) { throw 'Launcher remains mounted. Module and boot hook were left intact.' }
+            Dismount-MumuFile $connection $target '/data/adb/modules/lawnchair/system/priv-app/Lawnchair/Lawnchair.apk'
         }
         if (-not $factoryAvailable) {
             Invoke-MumuShell $connection "cp '$staging' '$target'" | Out-Null

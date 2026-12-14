@@ -198,11 +198,25 @@ function New-MumuConnection {
     }
     $connection = [pscustomobject]@{ InstallDir = $installation.InstallDir; AdbPath = $adb; Device = $device; VmIndex = $VmIndex }
     Write-Host "Connecting to VM $VmIndex at $device..."
-    Invoke-MumuNative $adb @('connect', $device) | Out-Null
-    $state = Invoke-MumuNative $adb @('-s', $device, 'get-state')
-    if ($state.StdOut -ne 'device') { throw "ADB target $device is not ready: $($state.Output)" }
+    # MuMu can report a cold boot complete before its ADB transport is ready.
+    # Reconnect only the selected endpoint, never restart the shared ADB server.
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        $state = Invoke-MumuNative $adb @('connect', $device) -AllowFailure -TimeoutSeconds 5
+        if ($state.ExitCode -eq 0) {
+            $state = Invoke-MumuNative $adb @('-s', $device, 'get-state') -AllowFailure -TimeoutSeconds 5
+            if ($state.ExitCode -eq 0 -and $state.StdOut -eq 'device') {
+                if (-not $Root) { break }
+                $state = Invoke-MumuNative $adb @('-s', $device, 'root') -AllowFailure -TimeoutSeconds 5
+                if ($state.ExitCode -eq 0) { break }
+            }
+        }
+        if ($attempt -eq 5 -or $state.Output -notmatch '\boffline\b|device .*not found') {
+            throw "ADB target $device is not ready: $($state.Output)"
+        }
+        Invoke-MumuNative $adb @('disconnect', $device) -AllowFailure -TimeoutSeconds 2 | Out-Null
+        Start-Sleep -Seconds 1
+    }
     if ($Root) {
-        Invoke-MumuNative $adb @('-s', $device, 'root') | Out-Null
         $watch = [Diagnostics.Stopwatch]::StartNew()
         $uid = $null
         while ($watch.Elapsed.TotalSeconds -lt $RootTimeoutSeconds) {
@@ -228,11 +242,42 @@ function Test-MumuFile {
     return $result.StdOut -eq 'PRESENT'
 }
 
+function Test-MumuManagedMount {
+    param($Connection, [string]$Target, [string]$Source)
+    # Reject stacked mounts and other tools' bind mounts, even if the bytes match.
+    $check = @'
+count=0
+while read -r device path rest; do
+    if [ "$path" = '{0}' ]; then count=$((count+1)); fi
+done < /proc/mounts || exit 1
+if [ "$count" = 0 ]; then echo UNMOUNTED
+elif [ "$count" = 1 ] && [ '{0}' -ef '{1}' ]; then echo MOUNTED
+else echo CONFLICT; fi
+'@ -f $Target, $Source
+    $result = Invoke-MumuShell $Connection $check
+    if ($result.StdOut -eq 'CONFLICT') { throw "Foreign or stacked mount at $Target. Refusing to change it." }
+    if ($result.StdOut -notin @('MOUNTED', 'UNMOUNTED')) { throw "Could not inspect mount at $Target." }
+    return $result.StdOut -eq 'MOUNTED'
+}
+
 function Test-MumuLauncherMount {
     param($Connection)
-    $result = Invoke-MumuShell $Connection 'test -r /proc/mounts || exit 1; while read -r source destination rest; do if [ "$destination" = /system/priv-app/Lawnchair/Lawnchair.apk ]; then echo MOUNTED; exit 0; fi; done < /proc/mounts; echo UNMOUNTED'
-    if ($result.StdOut -notin @('MOUNTED', 'UNMOUNTED')) { throw 'Could not inspect the launcher mount.' }
-    return $result.StdOut -eq 'MOUNTED'
+    Test-MumuManagedMount $Connection '/system/priv-app/Lawnchair/Lawnchair.apk' '/data/adb/modules/lawnchair/system/priv-app/Lawnchair/Lawnchair.apk'
+}
+
+function Dismount-MumuFile {
+    param($Connection, [string]$Target, [string]$Source)
+    if (-not (Test-MumuManagedMount $Connection $Target $Source)) { throw "Expected mount missing at $Target." }
+    $result = Invoke-MumuShell $Connection "umount '$Target'" -AllowFailure
+    if ($result.ExitCode -ne 0) {
+        # Android may keep the old inode open until the runtime restarts.
+        if ($result.Output -notmatch 'Device or resource busy' -or -not (Test-MumuManagedMount $Connection $Target $Source)) {
+            throw "Unmount failed for $Target. $($result.Output)"
+        }
+        Write-Host "Detaching busy mount at $Target."
+        Invoke-MumuShell $Connection "umount -l '$Target'" | Out-Null
+    }
+    if (Test-MumuManagedMount $Connection $Target $Source) { throw "Mount remains active at $Target." }
 }
 
 function Send-MumuVerifiedFile {

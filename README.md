@@ -35,7 +35,7 @@ $install = Resolve-MumuInstallation -MumuInstallDir (Read-Host 'MuMu 安装目�
 
 ### 操作前的准备
 
-运行去广告脚本**之前**，请先安装 HeliBoard（`helium314.keyboard/.latin.LatinIME`）。脚本会先检查、启用并设为默认输入法，再停用软件包。如果激活失败，Sogou 保持启用，并停止软件包、hosts 和 Windows 清理操作。只有去广告脚本会自动启动尚未运行的实例，启动超过 75 秒即报错；安装 APK、替换或还原桌面前，请自行启动实例。需要特权的脚本还会校验 root 权限。
+运行去广告脚本**之前**，请先安装 HeliBoard（`helium314.keyboard/.latin.LatinIME`）。脚本会先检查、启用并设为默认输入法，再停用软件包。如果激活失败，Sogou 保持启用，并停止软件包、hosts 和 Windows 清理操作。只有去广告脚本会自动启动尚未运行的实例，启动超过 75 秒即报错；安装 APK、替换或还原桌面前，请自行启动实例。需要特权的脚本会校验 ADB root 权限。hosts 屏蔽和桌面替换需要 KernelSU 启动脚本支持。若启动时目标 ADB 设备离线，脚本只会重试该设备，最多尝试五次。
 
 替换桌面要求 PATH 中有 Java、本地存在 `uber-apk-signer.jar`，以及**已完成平台重签名**的 `Lawnchair.15.0.0.Beta.3.0-aligned-signed.apk`。请按照[优化指南](MUMU_OPTIMIZATION_GUIDE.md)下载并重签名。脚本会在连接模拟器之前，对照 `platform.x509.pem` 校验证书，不会自动重签名，也不会使用原始上游 APK 作为备用文件。
 
@@ -68,7 +68,7 @@ pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\run.ps1
 | **底层虚拟化引擎** | VirtualBox 7.2.4 (网易定制版: `nemu-vbox7`) | 由 `nemu-vboxmanager.dll` 管理的无头（Headless）虚拟机后端 |
 | **模拟器安装路径** | `<MUMU_DIR>`（`$install.InstallDir`） | Android 15 相关运行时组件位于 `nx_device\15.0\` |
 | **虚拟机镜像目录** | `<MUMU_DIR>\vms\MuMuPlayer-15.0-<VM_INDEX>\` | 包含 `data.vdi` (用户数据), `system.vdi` (系统只读底包), `system-diff.vdi` |
-| **Root 方案** | 原生 KernelSU (`me.weishu.kernelsu`) & Magisk | 系统分区通过 overlayfs 挂载实现可写 (`/mnt/scratch/upperdir`) |
+| **Root 方案** | ADB root 和 KernelSU | 屏蔽列表和桌面均采用文件挂载，支持只读系统盘。 |
 
 ---
 
@@ -162,7 +162,9 @@ $connection = New-MumuConnection @vm
 
 ## 6. Android hosts 文件
 
-脚本会用仓库中的[屏蔽列表](hosts)**覆盖** `/system/etc/hosts` 并校验哈希。请提前备份自定义条目。Windows 端的缓存和配置变更会影响当前用户的多个实例，详见[去广告操作清单](MUMU_OPTIMIZATION_GUIDE.md#run-the-debloater)。
+可以保持**系统盘只读**。去广告脚本选中 HeliBoard 后，会将[屏蔽列表](hosts)存放在 `/data/adb/mumu-hosts/hosts`，再绑定挂载到 `/system/etc/hosts`。KernelSU 启动脚本 `/data/adb/post-fs-data.d/01_mumu_hosts.sh` 会在每次开机时重新挂载。原文件保持不变，挂载期间其中的条目会被隐藏。
+
+如有需要保留的自定义条目，请先合并到仓库的 [`hosts`](hosts) 文件。重复运行时，脚本会校验哈希，并复用内容未变的挂载。若缺少 KernelSU 守护进程或发现挂载冲突，脚本会在更改软件包和清理 Windows 文件前停止。详见[冷启动验证与停用方法](MUMU_OPTIMIZATION_GUIDE.md#verify-the-hosts-blocklist-after-a-cold-boot)及 [Windows 配置变更](MUMU_OPTIMIZATION_GUIDE.md#run-the-debloater)。
 
 ---
 
@@ -187,7 +189,7 @@ $connection = New-MumuConnection @vm
    * MuMu 的系统镜像采用了公开的标准 **AOSP Platform Test Key**。官方 GitHub 下载的 APK 采用开发者私钥签名，导致系统抛出 `SecurityException` 崩溃。
    * **解决方案**：使用 AOSP 平台测试证书对官方 Lawnchair 15 进行**二次重签名**。
 2. **底层 Overlayfs 索引节点损坏与 Vold 卸载机制**：
-   * MuMu 的系统分区采用 overlayfs 机制（可写层位于 `sda8` 的 `/mnt/scratch/upperdir/`）。
+   * 开启系统盘可写模式后，MuMu 的系统分区采用 overlayfs 机制（可写层位于 `sda8` 的 `/mnt/scratch/upperdir/`）。
    * 直接向 `/system/priv-app/` 写入文件或使用 `rm -rf .../oat` 删除目录，会在底层产生 whiteout 白化设备节点 (`c 0 0`) 并打上 `trusted.overlay.impure="y"` 扩展属性。
    * Android 开机早期，`vold` 守护进程会卸载 `/mnt/scratch`。此时非 root 进程（`system_server`, `uid=1000`）在 `stat()` 查询 `/system/priv-app/Lawnchair` 时会触发内核级 `EPERM`（无权限），导致 `PackageManagerService` 忽略该桌面并无限回退到系统的 `FallbackHome`。
    * **解决方案**：采用 **KernelSU `post-fs-data.d` 早期挂载** (`mount -o bind`)。在 PID 1 初始化阶段、PMS 扫描之前完成无损注入，完全不污染 `sda8` scratch 分区，冷启动 100% 稳定秒开。
@@ -204,6 +206,12 @@ $connection = New-MumuConnection @vm
 - 应用抽屉中的用户所有应用完整保留，按字母智能排序。
 - 获得原生纯净的 Material 3 Pixel 风格桌面与全功能桌面设置（图标包、手势、底栏配置等）。
 - 冷启动时间缩短至 **~6 秒**，无任何卡顿与闪退。
+
+### 重新安装或还原桌面
+
+运行 `.\restore_lawnchair.ps1 @vm` 可还原原厂桌面。还原会清除桌面布局和设置，hosts 屏蔽列表仍然生效。
+
+替换和还原脚本都会先核对挂载来源，再尝试正常卸载。若 Android 返回 `Device or resource busy`，脚本会再次核对来源，使用 `umount -l` 分离占用中的挂载，并确认挂载已解除。若挂载来源异常或发生其他卸载错误，脚本会停止。详见[桌面还原说明](MUMU_OPTIMIZATION_GUIDE.md#restore-the-factory-launcher)。
 
 ---
 
