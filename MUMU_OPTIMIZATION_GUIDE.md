@@ -1,357 +1,202 @@
-# MuMu Player 12 (Android 15) Complete Debloating, Optimization & Setup Guide
+# MuMu Player 12 setup and optimization for Android 15
 
-This guide provides a comprehensive, step-by-step technical blueprint for transforming **MuMu Player 12** running **Android 15** into a clean, telemetry-free, high-performance workstation environment. 
+To disable bundled apps and block ad domains, [select your instance](#select-your-instance), [install HeliBoard](#install-heliboard), then [run the debloater](#run-the-debloater). You can keep the stock launcher and use NAT throughout.
 
-It is designed to be fully reproducible by any user or AI agent on another instance of MuMu Player 12.
+| Other tasks | When to use them |
+| --- | --- |
+| [Replace Lawnchair](#replace-lawnchair) | Remove the inactive “Search games & apps” bar. |
+| [Restore the factory launcher](#restore-the-factory-launcher) | Undo the launcher replacement or recover from a failed install. |
+| [Configure bridge mode](#configure-bridge-mode) | Give the emulator its own IP address on your LAN. |
+| [Share pictures with Android](#share-pictures-with-android) | Make images copied from Windows appear in the Android media picker. |
+| [Run the regression tests](#run-the-regression-tests) | Check the scripts without connecting to an emulator. |
 
----
+## Select your instance
 
-## 1. System Architecture & Prerequisites
+This guide covers MuMu Player 12 on Windows with a 64-bit Android 15 guest (SDK 35). The reference setup used the MuMu 6.0 client, core 6.8.1.0 and KernelSU. Debloating and launcher changes require root access through ADB. Launcher replacement also needs KernelSU boot hooks.
 
-### Architecture Overview
-* **Emulator**: MuMu Player 12 (Core 6.8.1.0 / MuMu 6.0 client).
-* **Guest OS**: Android 15 (`vanillaicecream`, SDK 35, 64-bit).
-* **Virtualization Backend**: NetEase custom VirtualBox build (`nemu-vbox7`).
-* **Storage Structure**: System partition mounted read-write via overlayfs (`/mnt/scratch/upperdir`).
-* **Root Solution**: Native KernelSU (`me.weishu.kernelsu`).
-
-### Script requirements and failure behavior
-
-Use Windows PowerShell 5.1 or PowerShell 7 and keep `mumu_common.ps1` beside the four entry-point scripts. Set `-MumuInstallDir` explicitly if your installation differs from the scripts' default `D:\Program Files\Netease\MuMu Player 12`. Every script validates the selected Android 15 VM, queries its assigned NAT port, and verifies ADB connectivity. Bridge mode uses only the configured adapter's neighbor table and bounded asynchronous .NET subnet probes (30 seconds); unresolved or ambiguous bridge targets are errors, never NAT fallbacks.
-
-Only the debloater may start a stopped VM, with a 75-second startup deadline. The installer and launcher scripts require a running instance. Privileged operations require verified root access. Necessary command failures stop subsequent steps and return exit `1`; earlier changes are not automatically rolled back. APK installation requires ADB exit `0` and a `Success` line. Cancelling its file picker returns `0`, and the batch wrapper preserves exit status and filenames with spaces, `&` and `!`.
-
-Install HeliBoard before debloating. The script must confirm, enable and select `helium314.keyboard/.latin.LatinIME` before package, hosts or Windows cleanup changes. If that fails, it leaves Sogou enabled and stops. It does not download a replacement keyboard.
-
-### Locating the MuMu Installation Directory (`<MUMU_DIR>`)
-MuMu Player is typically installed at `C:\Program Files\Netease\MuMu Player 12\` by default, or at a custom drive/directory chosen during installation.
-
-You can set this path manually in PowerShell, or auto-detect it from the Windows Registry:
-```powershell
-# Auto-detect from Windows Registry
-$mumuDir = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
-    Where-Object { $_.DisplayName -like "*MuMu*" }).InstallLocation
-
-# Or define manually if installed elsewhere:
-# $mumuDir = "C:\Program Files\Netease\MuMu Player 12"
-
-$adb = Join-Path $mumuDir "nx_device\15.0\shell\adb.exe"
-if (-not (Test-Path $adb)) { $adb = Join-Path $mumuDir "shell\adb.exe" }
-$mumuCli = Join-Path $mumuDir "nx_main\mumu-cli.exe"
-$vmDir = Join-Path $mumuDir "vms\MuMuPlayer-15.0-1"
-```
-
-* **ADB Executable**: `<MUMU_DIR>\nx_device\15.0\shell\adb.exe` (or `<MUMU_DIR>\shell\adb.exe`)
-* **MuMu CLI Tool**: `<MUMU_DIR>\nx_main\mumu-cli.exe`
-* **VM Data & Configurations**: `<MUMU_DIR>\vms\MuMuPlayer-15.0-1\`
-
----
-
-## 2. High-Performance Network Bridging (1 Gbps Line-Rate Setup)
-
-By default, MuMu Player runs in **NAT Mode**, which routes traffic through VirtualBox *Slirp* user-space software sockets. This imposes severe CPU context-switching overhead and throttles network throughput to **30–80 Mbps**. 
-
-Configuring **Network Bridge Mode** binds the VM directly to your physical host Ethernet or Wi-Fi adapter at Layer 2 (Data Link layer), providing full line-rate **1 Gbps (1,000 Mbps)** throughput with ultra-low **~3.7 ms** latency.
-
-### Step-by-Step Configuration
-
-1. **Enable Network Bridge in MuMu Settings**:
-   - Open MuMu Player Settings ➔ **Basic** / **Network Settings**.
-   - Set Network Mode to **Bridge Mode**.
-   - Select your physical network adapter (e.g., your primary Intel/Realtek Gigabit Ethernet or Wi-Fi adapter).
-   - Set IP assignment to **DHCP** and click Save / Restart.
-
-2. **Locate the VM's Bridged IP Address**:
-   - The VM acts as an independent physical device on your LAN, obtaining an IP directly from your local router.
-   - You can retrieve the VM's hardware MAC address from:
-     ```powershell
-     $vmMac = (Get-Content (Join-Path $vmDir "macaddress") -Raw).Trim()
-     ```
-   - Query your Windows host ARP neighbor table to find the corresponding IP:
-     ```powershell
-     $formattedMac = ($vmMac -replace '..(?!$)', '$0-')
-     (Get-NetNeighbor -LinkLayerAddress $formattedMac).IPAddress
-     ```
-
-3. **Connect via ADB Directly to the Bridged IP**:
-   ```powershell
-   $vmIp = "<VM_IP>"  # Replace with the resolved bridged LAN IP (e.g. 192.168.1.x / 10.0.0.x)
-   
-   & $adb connect "$($vmIp):5555"
-   & $adb -s "$($vmIp):5555" root
-   & $adb connect "$($vmIp):5555"
-   ```
-   *(Note: In Bridged Mode, VirtualBox disables the loopback NAT port `127.0.0.1:16416`. Always connect directly to the VM's LAN IP).*
-
----
-
-## 3. Bloatware, Adware & Telemetry Neutralization
-
-### A. Disable NetEase Adware & Telemetry Packages
-Inside Android 15, NetEase runs several background services that push game ads, record device telemetry, and consume background CPU cycles. Install HeliBoard first (see section 5). The automated debloater enforces this prerequisite. For manual shell commands, verify the replacement before disabling any package:
-
-```bash
-# Connect to ADB shell as root
-adb -s <VM_IP>:5555 shell
-
-# Stop before disabling packages if HeliBoard is missing or cannot be selected.
-ime list -a -s | grep -Fxq 'helium314.keyboard/.latin.LatinIME' || exit 1
-ime enable helium314.keyboard/.latin.LatinIME || exit 1
-ime set helium314.keyboard/.latin.LatinIME || exit 1
-[ "$(settings get secure default_input_method)" = 'helium314.keyboard/.latin.LatinIME' ] || exit 1
-
-# 1. Disable NetEase App Store (pushes ads and promotional carousels)
-pm disable-user --user 0 com.mumu.store
-
-# 2. Disable NetEase SensorsData Analytics & Tracking SDK
-pm disable-user --user 0 com.mumu.shared.sdk
-
-# 3. Disable MuMu Accelerator (background VPN daemon sending telemetry)
-pm disable-user --user 0 com.mumu.acc
-
-# 4. Disable Open Anonymous Device Identifier (OAID) tracking framework
-pm disable-user --user 0 com.nemu.oaidmanager
-
-# 5. Disable NetEase Network Location Provider tracker
-pm disable-user --user 0 com.nemu.nlp
-
-# 6. Disable bundled Sogou IME (adware keyboard with Chinese query logging)
-pm disable-user --user 0 com.sohu.inputmethod.sogou.chuizi
-
-# 7. Disable redundant AOSP system shells
-pm disable-user --user 0 com.android.chromium
-pm disable-user --user 0 com.android.camera2
-
-# 8. Uninstall leftover Google installer wizard
-pm uninstall -k --user 0 com.nemu.googleinstaller
-```
-
-*(Note: If you use MuMu's multi-account cloner, keep `com.netease.mumu.cloner` intact).*
-
-### B. In-Guest DNS Sinkhole (`/system/etc/hosts`)
-MuMu's system partition overlayfs is mounted read-write. You can block NetEase tracking domains directly inside Android's `/system/etc/hosts`:
-
-```bash
-# Append tracking endpoints to /system/etc/hosts
-cat << 'EOF' >> /system/etc/hosts
-
-# NetEase MuMu Telemetry & Ad Blocking
-0.0.0.0 sentry.netease.com
-0.0.0.0 zsos-api.ntes53.netease.com
-0.0.0.0 sigma-agentlog-a11xxna.proxima.nie.easebar.com
-0.0.0.0 fcount-api.webapp.easebar.com
-0.0.0.0 mumu-apk.fp.ps.netease.com
-0.0.0.0 active.mumu.163.com
-0.0.0.0 stat.nie.netease.com
-0.0.0.0 gvod.nie.netease.com
-0.0.0.0 adl.netease.com
-0.0.0.0 crash.nie.netease.com
-0.0.0.0 api.mumu.netease.com
-0.0.0.0 api-pro.mumu.163.com
-0.0.0.0 api.mumu.nie.netease.com
-0.0.0.0 event.sc.gearupportal.com
-0.0.0.0 oaid.wps.cn
-0.0.0.0 log.immomo.com
-0.0.0.0 track.tenjin.io
-0.0.0.0 adash.man.aliyuncs.com
-0.0.0.0 sensorsdata.analytics.netease.com
-EOF
-```
-
-### C. Windows Host-Side Protections
-NetEase's Windows client downloads ad banners, spawns floating desktop popups, and scans running processes on the host. Neutralize these behaviors in PowerShell on Windows:
+1. Start the target instance in MuMu and check its index in the multi-instance manager.
+2. Open Windows PowerShell 5.1 or PowerShell 7 in the repository folder. Keep [`mumu_common.ps1`](mumu_common.ps1) beside the other scripts.
+3. Edit the path and index below. Use the same PowerShell session for the rest of the guide.
 
 ```powershell
-# 1. Immediately dismiss any active desktop ad banner and stop the background ad service
-Get-Process -Name "MuMuNxService" -ErrorAction SilentlyContinue | Stop-Process -Force
-
-# 2. Clear cached banner ads and lock folder permissions against aria2 downloads
-$adDir = "$env:APPDATA\Netease\MuMuPlayer\data\ProgramAds"
-if (Test-Path $adDir) {
-    Remove-Item -Recurse -Force "$adDir\*"
-    if (-not (Test-Path "$adDir\advertisement")) { New-Item -ItemType Directory -Path "$adDir\advertisement" -Force | Out-Null }
-    icacls "$adDir\advertisement" /deny Everyone:(OI)(CI)(W,D)
+$vm = @{
+    MumuInstallDir = 'C:\Program Files\Netease\MuMu Player 12'
+    VmIndex = 1
 }
-
-# 3. Neutralize host process scanner configuration
-$reportConfig = "$env:APPDATA\Netease\MuMuPlayer\configs\report_app_data_config.json"
-if (Test-Path $reportConfig) {
-    Set-Content -Path $reportConfig -Value "{}"
-    Set-ItemProperty -Path $reportConfig -Name IsReadOnly -Value $true
-}
-
-# 4. (Optional) Block host-side ad delivery endpoints in Windows hosts file
-# C:\Windows\System32\drivers\etc\hosts:
-# 0.0.0.0 api.mumu.nie.netease.com
-# 0.0.0.0 nemu.fp.ps.netease.com
+$cli = Join-Path $vm.MumuInstallDir 'nx_main\mumu-cli.exe'
+& $cli info -v $vm.VmIndex
 ```
 
-> [!NOTE]
-> For complete reverse-engineering details on how `MuMuNxService.exe` polls NetEase APIs, triggers `aria2.exe`, and constructs the topmost `NxServiceWindow` desktop banner, see [DESKTOP_AD_BANNER_INVESTIGATION.md](DESKTOP_AD_BANNER_INVESTIGATION.md).
+Confirm that `index` matches your instance and `android_version` is `15.0`. The examples pass both settings with `@vm`. If you omit them, the scripts default to `D:\Program Files\Netease\MuMu Player 12` and instance `1`.
 
----
+The scripts use MuMu's bundled ADB at `nx_device\15.0\shell\adb.exe` or `shell\adb.exe`. In NAT mode they query the instance's assigned port. Only the debloater can start a stopped instance, and it waits up to 75 seconds.
 
-## 4. Replacing MuMu's Custom Lawnchair with Official Lawnchair 15 (Material 3 Pixel Desktop)
+## Install HeliBoard
 
-### The Problem
-MuMu Player ships with a proprietary, closed-source fork of Lawnchair 15 located at `/system/priv-app/Lawnchair/Lawnchair.apk`. 
-NetEase modified the root layout to inject `app:id/mumu_search_bar`. Once `com.mumu.store` is disabled, this element becomes an unresponsive, dead `"Search games & apps"` banner at the top of the desktop.
+The debloater disables the bundled Sogou keyboard. Download the [HeliBoard APK](https://github.com/HeliBorg/HeliBoard/releases), run the installer and select the APK in the file picker.
 
-### The Android 15 Quickstep Crash & Boot Hang ("Phone is starting...")
-If you attempt to replace this APK with the official upstream release from GitHub (`Lawnchair 15 Beta 3`):
-1. **The Symptom**: On cold boot, the emulator gets permanently stuck at `"Phone is starting..."` (`com.android.settings.FallbackHome`), with Lawnchair failing to load or repeatedly crashing.
-2. **The Dual Root Causes**: 
-   - **Root Cause A (Signature & Settings Privilege)**:
-     - Lawnchair 15's Quickstep gesture navigation queries `@hide` system settings (`swipe_bottom_to_notification_enabled`) and requires `signature|recents` (`android.permission.MANAGE_ACTIVITY_TASKS`).
-     - In Android 15, hidden settings keys and recents management are restricted strictly to **Platform-Signed System Applications**.
-     - NetEase built MuMu's Android 15 ROM with the standard **AOSP Platform Test Key** (`SHA256: C8:A2:E9:BC:CF:59:7C:2F:B6:DC:66:BE:E2:93:FC:13:F2:FC:47:EC:77:BC:6B:2B:0D:52:C1:1F:51:19:2A:B8`).
-     - An APK signed with Lawnchair's developer release key will throw `java.lang.SecurityException: Settings key: <swipe_bottom_to_notification_enabled> is not readable`.
-   - **Root Cause B (Overlayfs Inode Corruption & Vold Teardown)**:
-     - MuMu mounts `/system` as an overlayfs backed by a persistent scratch partition (`/mnt/scratch/upperdir/` on `sda8`).
-     - Directly copying files into `/system/priv-app` or running `rm -rf /system/priv-app/Lawnchair/oat` creates overlayfs whiteout character devices (`c 0 0 oat`) and tags the directory with `trusted.overlay.impure="y"`.
-     - During early boot, Android's `vold` daemon unmounts `/mnt/scratch`. Because the kernel's overlayfs driver cannot verify dirty upperdir whiteout metadata once the underlying mount point changes, non-root processes (`system_server`, `uid=1000`) encounter kernel-level `EPERM` (Operation not permitted) on `stat()` calls to `/system/priv-app/Lawnchair`.
-     - Consequently, `PackageManagerService` skips Lawnchair, wipes its state, and defaults to `com.android.settings.FallbackHome`.
-   - **Root Cause C (`pm uninstall` Strips Home Role)**:
-     - Running `pm uninstall app.lawnchair` sets `installed=false` for User 0 and unbinds `android.app.role.HOME`.
-
----
-
-### The Complete Solution: Platform Resigning + KernelSU Early Bind-Mount
-
-To achieve 100% stability across cold reboots with zero crashes:
-1. Resign the official Lawnchair 15 APK with the AOSP platform key.
-2. Inject the APK using **KernelSU's `post-fs-data.d` early bind-mount** before `PackageManagerService` starts, leaving the underlying squashfs and overlayfs scratch partition untouched.
-
-#### Step 1: Obtain the AOSP Platform Keypair
-Download the standard open-source AOSP platform keypair:
 ```powershell
-curl.exe -L -o "platform.pk8" "https://raw.githubusercontent.com/aosp-mirror/platform_build/master/target/product/security/platform.pk8"
-curl.exe -L -o "platform.x509.pem" "https://raw.githubusercontent.com/aosp-mirror/platform_build/master/target/product/security/platform.x509.pem"
+.\install_apk.ps1 @vm
 ```
 
-#### Step 2: Convert to PKCS12 Keystore
-Using OpenSSL (included with Git for Windows):
+Look for `SUCCESS: APK installed successfully into MuMu Player.` Cancelling the picker also returns exit code `0`, so check the message. The installer uses `adb install -r -d -g`, which requests runtime permissions. Only install APKs you trust.
+
+The debloater enables `helium314.keyboard/.latin.LatinIME` and checks that Android selected it as the default. If this check fails, the script stops before disabling Sogou, changing other packages, replacing the hosts file or cleaning up Windows.
+
+## Run the debloater
+
+> [!WARNING]
+> Back up the instance and save any custom Android hosts entries first. The script **replaces** `/system/etc/hosts` and also changes MuMu files in your Windows profile. Those Windows changes can affect other instances. If a step fails, earlier changes remain in place.
+
+Review what [`mumu_debloater.ps1`](mumu_debloater.ps1) changes before running it.
+
+| Scope | Changes |
+| --- | --- |
+| Android user 0 | Removes `com.nemu.googleinstaller` for this user with `-k` to keep its data. Disables the packages listed below if present. |
+| Android system | Copies the repository's [hosts file](hosts) to `/system/etc/hosts`, sets permissions to `0644` and verifies the SHA-256 checksum. This requires a writable system path. |
+| Windows ad cache | Clears the contents of `data\ProgramAds\advertisement` and tries to stop `MuMuNxService`. |
+| Windows configuration | Replaces `data\ProgramAds\programAds.json` and `configs\report_app_data_config.json` with `{}` and marks them read-only if they exist. |
+
+Windows paths above are relative to `%APPDATA%\Netease\MuMuPlayer`. Save copies of the two JSON files if you want to restore them later. See the [desktop banner investigation](DESKTOP_AD_BANNER_INVESTIGATION.md) for details.
+
+<details>
+<summary>Packages disabled for Android user 0</summary>
+
+| Component | Package |
+| --- | --- |
+| MuMu Store | `com.mumu.store` |
+| MuMu shared SDK | `com.mumu.shared.sdk` |
+| MuMu Accelerator | `com.mumu.acc` |
+| Device identifier service | `com.nemu.oaidmanager` |
+| Network location provider | `com.nemu.nlp` |
+| Sogou keyboard | `com.sohu.inputmethod.sogou.chuizi` |
+| Chromium | `com.android.chromium` |
+| Camera | `com.android.camera2` |
+
+The script skips missing or already disabled packages and leaves `com.netease.mumu.cloner` alone.
+
+</details>
+
 ```powershell
-$openssl = "C:\Program Files\Git\usr\bin\openssl.exe"
-& $openssl pkcs8 -inform DER -nocrypt -in "platform.pk8" -out "platform.key"
-& $openssl pkcs12 -export -in "platform.x509.pem" -inkey "platform.key" -out "platform.p12" -name platform -password pass:android
+.\mumu_debloater.ps1 @vm
 ```
 
-#### Step 3: Resign Official Lawnchair 15 Beta 3
+On success, open a text field in Android and check that HeliBoard appears. The script verifies the keyboard, package state and blocklist. Stopping the Windows banner process is best effort. If the script exits with code `1`, check its error message before retrying.
+
+## Replace Lawnchair
+
+MuMu's launcher keeps its “Search games & apps” bar after you disable the store. If the inactive bar bothers you, you can replace the launcher with Lawnchair 15 Beta 3. Save your work first. Both launcher scripts restart the Android runtime.
+
+> [!CAUTION]
+> This procedure is specific to the MuMu image that uses the [public AOSP platform test key](https://source.android.com/docs/core/ota/sign_builds). Anyone can sign an APK with that key. Use a trusted upstream APK and keep this setup confined to a test instance. The signature check confirms a match with the repository certificate. It cannot establish where the APK came from.
+
+### Prepare the files
+
+Start with [the instance settings](#select-your-instance). Make sure `java.exe` is on `PATH` and adjust the OpenSSL path below if needed. Save these files in the repository folder.
+
+| Source | Local filename |
+| --- | --- |
+| [Lawnchair 15 Beta 3](https://github.com/LawnchairLauncher/lawnchair/releases/tag/v15.0.0-beta3.0) | `Lawnchair.15.0.0.Beta.3.0.apk` |
+| [uber-apk-signer 1.3.0](https://github.com/patrickfav/uber-apk-signer/releases/tag/v1.3.0) | `uber-apk-signer.jar` |
+| [AOSP platform test key](https://raw.githubusercontent.com/aosp-mirror/platform_build/master/target/product/security/platform.pk8) | `platform.pk8` |
+
+Use the [certificate in this repository](platform.x509.pem). Its SHA-256 fingerprint is `C8:A2:E9:BC:CF:59:7C:2F:B6:DC:66:BE:E2:93:FC:13:F2:FC:47:EC:77:BC:6B:2B:0D:52:C1:1F:51:19:2A:B8`.
+
+### Sign the APK
+
+Run these commands in the repository folder. They create `platform.key` and `platform.p12`. If you already have files with those names, move them aside first.
+
 ```powershell
-# Download uber-apk-signer
-curl.exe -L -o "uber-apk-signer.jar" "https://github.com/patrickfav/uber-apk-signer/releases/download/v1.3.0/uber-apk-signer-1.3.0.jar"
+$openssl = 'C:\Program Files\Git\usr\bin\openssl.exe'
+& $openssl pkcs8 -inform DER -nocrypt -in platform.pk8 -out platform.key
+if ($LASTEXITCODE -ne 0) { throw 'Key conversion failed.' }
 
-# Resign official Lawnchair 15 Beta 3 APK
-java -jar "uber-apk-signer.jar" -a "Lawnchair.15.0.0.Beta.3.0.apk" --ks "platform.p12" --ksAlias platform --ksPass android --ksKeyPass android --allowResign -o "."
+& $openssl pkcs12 -export -in platform.x509.pem -inkey platform.key -out platform.p12 -name platform -password pass:android
+if ($LASTEXITCODE -ne 0) { throw 'Keystore creation failed.' }
+
+$signerArgs = @(
+    '-jar', '.\uber-apk-signer.jar', '-a', '.\Lawnchair.15.0.0.Beta.3.0.apk',
+    '--ks', 'platform.p12', '--ksAlias', 'platform',
+    '--ksPass', 'android', '--ksKeyPass', 'android', '--allowResign', '-o', '.'
+)
+java.exe @signerArgs
+if ($LASTEXITCODE -ne 0) { throw 'APK signing failed.' }
 ```
 
-Without `--overwrite`, the signer creates **`Lawnchair.15.0.0.Beta.3.0-aligned-signed.apk`** and leaves the input APK unchanged. Deploy that output. Do not accidentally deploy the original upstream-signed input. APKs, signer JARs and private keys remain local and ignored by Git.
+Check that the signer created **`Lawnchair.15.0.0.Beta.3.0-aligned-signed.apk`**. Keep the original APK unchanged. Git ignores the APKs, JAR, private key and keystore.
 
-#### Step 4: Automated Deployment via KernelSU (`replace_lawnchair.ps1`)
-Require Java on PATH and a local `uber-apk-signer.jar`. The installer verifies the APK's signature against the SHA-256 fingerprint of the tracked `platform.x509.pem` before connecting to MuMu. Missing verification tools or a certificate mismatch are fatal; it never signs automatically or falls back to the original APK. With the target instance running, deploy:
+### Deploy and verify
+
+With the instance running, use the signed output and JAR from the previous step. These are the default filenames for [`replace_lawnchair.ps1`](replace_lawnchair.ps1). For other locations, pass `-SignedApkPath` and `-SignerJarPath`.
+
 ```powershell
-.\replace_lawnchair.ps1 -VmIndex 1 -MumuInstallDir $mumuDir `
-    -SignedApkPath ".\Lawnchair.15.0.0.Beta.3.0-aligned-signed.apk" -SignerJarPath ".\uber-apk-signer.jar"
+.\replace_lawnchair.ps1 @vm
 ```
 
-The script first pulls and checksum-verifies a nonempty original backup at `backup/vm-<index>/Lawnchair_mumu_original.apk`. It uploads to a temporary device path, verifies SHA-256, deploys the module APK, verifies the live bind mount and its checksum, and only then writes the boot hook and restarts Android. It stops on any necessary failure, and never edits the raw scratch partition to repair legacy corruption. Preserve the per-instance backup. If a replacement is already mounted but no backup exists, restore the factory launcher before attempting a new backup.
+1. The script verifies the APK signature before connecting to MuMu. It never signs the APK itself.
+2. On first install, it saves the original APK to `backup\vm-<index>\Lawnchair_mumu_original.apk` and checks its size and SHA-256. **Keep this backup with the matching instance.**
+3. It verifies the upload and mounts the module APK over `/system/priv-app/Lawnchair/Lawnchair.apk`. After checking the live mount and checksum, it writes the KernelSU boot hook at `/data/adb/post-fs-data.d/00_lawnchair.sh`. The module uses `skip_mount` to avoid a second mount.
+4. It restarts Android, waits up to 90 seconds for the package manager, then allows up to 30 seconds for `app.lawnchair` to hold the HOME role and run.
 
-**How the KernelSU Hook Works Under the Hood**:
-1. Creates a KernelSU module directory:
-   `/data/adb/modules/lawnchair/system/priv-app/Lawnchair/Lawnchair.apk`
-   The module includes `skip_mount` so KernelSU does not add a second automatic mount.
-2. Creates an early boot hook in `/data/adb/post-fs-data.d/00_lawnchair.sh`:
-   ```bash
-   #!/system/bin/sh
-   mount -o bind /data/adb/modules/lawnchair/system/priv-app/Lawnchair/Lawnchair.apk /system/priv-app/Lawnchair/Lawnchair.apk
-   ```
-3. Because `post-fs-data.d` runs from PID 1 before Zygote and `PackageManagerService` initialize, the bind mount propagates cleanly to all Android mount namespaces (`MS_SHARED`).
-4. Re-registers the home role without destructive uninstalls:
-   ```bash
-   cmd role add-role-holder android.app.role.HOME app.lawnchair
-   ```
+Press Home and confirm the MuMu search bar is gone. If you see “Phone is starting…” or a timeout, use the checks below before retrying.
 
-#### Step 5: Verification
-The scripts allow up to 90 seconds for Android and PackageManager readiness, then up to 30 seconds for a verified HOME role and running Lawnchair process. They return failure on timeout. For additional manual inspection:
+| Symptom | What to check |
+| --- | --- |
+| Signature verification fails | Check Java, the signer JAR and the `-aligned-signed.apk` filename. The upstream signature can cause Quickstep settings errors on this image. |
+| A replacement is mounted but the original backup is missing | Restore the factory launcher before creating another backup. |
+| Android stays on the fallback home screen | Check that KernelSU loads the boot hook. Avoid uninstalling `app.lawnchair` or editing the system overlay directly. Uninstalling can remove the HOME role, and a damaged overlay can leave the APK inaccessible. |
+
+## Restore the factory launcher
+
+> [!WARNING]
+> Restoring **clears Lawnchair settings and the home-screen layout**. It leaves the debloater's package, hosts and Windows changes in place.
+
+Start the instance, [select the same index](#select-your-instance) and run [`restore_lawnchair.ps1`](restore_lawnchair.ps1).
+
 ```powershell
-# Check package version and privileges
-& $adb shell "dumpsys package app.lawnchair | grep -E 'versionName|flags|seinfo'"
-# Output should show: versionName=15.Beta 3, flags=...[SYSTEM], privateFlags=...[PRIVILEGED]
-
-# Check active window focus
-& $adb shell "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'"
-# Output should show: app.lawnchair/app.lawnchair.LawnchairLauncher
+.\restore_lawnchair.ps1 @vm
 ```
 
-#### Step 6: Restoring Factory NetEase Lawnchair
-If you ever want to revert back to MuMu's stock launcher, run:
+The script checks for the underlying factory APK or a nonempty backup before removing the mount. It accepts the older `backup\Lawnchair_mumu_original.apk` only for VM 1. If it needs to copy a backup, it verifies the restored bytes before removing the boot hook and module. It then clears launcher data, restarts Android and verifies the HOME role and running process.
+
+If neither source is available, the script leaves the module and hook in place. It cannot repair a damaged scratch partition. Recover the original backup for that instance before retrying.
+
+## Configure bridge mode
+
+Keep NAT unless you need a separate LAN address. Bridge mode gives the VM its own address and uses ADB on port `5555`. Use a trusted network. Throughput and latency depend on your adapter, network and workload.
+
+1. In MuMu settings, open **Network Settings** and select **Bridge Mode**.
+2. Choose the active physical Ethernet or Wi-Fi adapter, select **DHCP**, save and restart the instance.
+3. In the same PowerShell session, check which device the scripts resolve.
+
 ```powershell
-.\restore_lawnchair.ps1 -VmIndex 1 -MumuInstallDir $mumuDir
+. .\mumu_common.ps1
+$connection = New-MumuConnection @vm
+$connection.Device
 ```
-Restoration checks for an underlying factory APK or nonempty per-instance backup before teardown. It unmounts successfully before removing the module, verifies any restored backup bytes, and stops before cache clearing or restart if restoration fails. The old shared `backup/Lawnchair_mumu_original.apk` is accepted only for VM 1. Restoration clears Lawnchair settings and home-screen layout. Legacy scratch corruption is not repaired automatically; if a required recovery copy cannot be written, the script reports failure.
 
----
+Expect the VM's LAN IP followed by `:5555`. The helper matches the VM's MAC address on the selected adapter and probes its subnet if necessary. If discovery fails or finds multiple matches, check the adapter, DHCP lease and stale neighbor entries. The scripts stop instead of falling back to NAT.
 
-## 5. Modern System Utilities (FOSS)
+## Share pictures with Android
 
-Install the following vetted open-source utilities to replace proprietary components:
+Copy an image to MuMu's shared Pictures folder. On the reference installation, `%USERPROFILE%\Documents\MuMu共享文件夹\Pictures\` maps to `/sdcard/Pictures/` in Android. Check MuMu's shared folder settings if your path differs.
 
-### 1. Material Files (`me.zhanghai.android.files`)
-* **Purpose**: Desktop-grade root file manager.
-* **Key Features**: Dual-pane navigation (ideal for landscape/tablet displays), built-in archive management (`.zip`, `.7z`, `.tar`), KernelSU root explorer, and Windows SMB file sharing support.
-* **Installation & Permissions**:
-  ```powershell
-  & $adb -s "<VM_IP>:5555" install -r "MaterialFiles.apk"
-  & $adb -s "<VM_IP>:5555" shell "appops set me.zhanghai.android.files MANAGE_EXTERNAL_STORAGE allow"
-  ```
+If a file appears in Android's file manager but is missing from the gallery, request a media scan. After [selecting your instance](#select-your-instance), replace `wallpaper.png` with the actual filename. This works in both NAT and bridge mode.
 
-### 2. Image 2 Wallpaper (`com.shirobakama.wallpaper`)
-* **Purpose**: Precise wallpaper scaling and positioning tool.
-* **Key Features**: Allows setting high-resolution and 4K wallpapers with 1:1 pixel rendering, "Fit to screen", and "No scroll" modes. Bypasses Android's default behavior of forcing square crops or stretching images across multiple virtual screens.
-* **Installation & Permissions**:
-  ```powershell
-  & $adb -s "<VM_IP>:5555" install -r "Image_2_Wallpaper.apk"
-  & $adb -s "<VM_IP>:5555" shell "pm grant com.shirobakama.wallpaper android.permission.READ_MEDIA_IMAGES"
-  ```
+```powershell
+. .\mumu_common.ps1
+$connection = New-MumuConnection @vm
+$file = [uri]::EscapeDataString('wallpaper.png')
+& $connection.AdbPath -s $connection.Device shell "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///sdcard/Pictures/$file'"
+```
 
-### 3. HeliBoard (`helium314.keyboard`)
-* **Purpose**: Privacy-focused, offline AOSP keyboard.
-* **Key Features**: Replaces the ad-supported Sogou IME. Fully offline with zero network permissions, custom themes, clipboard history, and multilingual support.
-* **Installation & Activation**:
-  ```powershell
-  & $adb -s "<VM_IP>:5555" install -r "HeliBoard.apk"
-  & $adb -s "<VM_IP>:5555" shell "ime enable helium314.keyboard/.latin.LatinIME"
-  & $adb -s "<VM_IP>:5555" shell "ime set helium314.keyboard/.latin.LatinIME"
-  ```
+Reopen the gallery or wallpaper picker. You can use [Material Files](https://github.com/zhanghai/MaterialFiles/releases) (`me.zhanghai.android.files`) to check the shared folder and Image 2 Wallpaper (`com.shirobakama.wallpaper`) to adjust scaling and placement. Install optional APKs with `.\install_apk.ps1 @vm`.
 
----
+## Run the regression tests
 
-## 6. Shared Folder & Automatic Media Indexing
-
-### Directory Mapping
-* **Windows Host Path**: `C:\Users\<Username>\Documents\MuMu共享文件夹\Pictures\`
-* **Android Mount Path**: `/sdcard/Pictures/` (mapped via `/mnt/shared/MuMuShared/Pictures/`)
-
-### Resolving Missing Media Files in Gallery
-When dropping images (such as 4K screenshots or wallpapers) into the Windows shared folder, Android's gallery or wallpaper picker may not display them immediately.
-
-* **Cause**: VirtualBox's `vboxsf` shared folder driver does not generate Linux kernel `inotify` file-creation events, meaning Android's `MediaStore` database is not notified of new files added from Windows.
-* **Solution**: Trigger the Android media scanner manually via ADB broadcast without needing to reboot the emulator:
-  ```powershell
-  & $adb -s "<VM_IP>:5555" shell "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///sdcard/Pictures/<filename.png>'"
-  ```
-   Once the broadcast completes (`result=0`), the image is immediately accessible to Image 2 Wallpaper and all Android file pickers.
-
----
-
-## 7. Isolated Regression Checks
-
-These checks compile fake Windows CLI, ADB and Java processes using Windows PowerShell's bundled .NET Framework compiler. They need no additional testing framework and never connect to a real emulator. Run both supported hosts:
+The [test suite](tests/run.ps1) compiles stand-ins for MuMu CLI, ADB and Java with the Windows .NET Framework compiler. It runs without a live emulator and checks VM selection, network discovery, keyboard activation, package changes, launcher recovery and APK installation.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\run.ps1
 pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\run.ps1
 ```
-
-The suite exercises queried NAT ports, bridge discovery, identity/connection errors, native stderr and timeouts, signature prerequisites, backup/upload/mount failures, safe restoration, Android/launcher timeouts, keyboard prerequisites, repeated debloating, and APK/batch argument and exit-code handling. Any live verification should use a disposable instance separately.
