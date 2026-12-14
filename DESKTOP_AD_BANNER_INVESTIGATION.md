@@ -4,9 +4,9 @@
 
 Even after stripping guest-side Android adware and replacing the launcher, a persistent floating banner advertisement can appear directly on the Windows desktop in the bottom-right corner. 
 
-This banner hovers above the taskbar, remains top-most (`WS_EX_TOPMOST`), and persists even when the main emulator UI ([`MuMuNxMain.exe`](file:///D:/Program%20Files/Netease/MuMu%20Player%2012/nx_main/MuMuNxMain.exe)) is minimized.
+This banner hovers above the taskbar, remains top-most (`WS_EX_TOPMOST`), and persists even when the main emulator UI (`MuMuNxMain.exe`) is minimized.
 
-This document details the reverse engineering investigation that identified the origin, process hierarchy, network trigger, caching mechanism, and window properties of this banner, along with instructions to permanently neutralize it.
+This document details the reverse engineering investigation that identified the origin, process hierarchy, network trigger, caching mechanism, and window properties of this banner, along with instructions to dismiss the banner and clear its cache.
 
 ---
 
@@ -16,8 +16,8 @@ Runtime inspection of desktop windows on the Windows interactive station (`WinSt
 
 | Property | Value | Description |
 | :--- | :--- | :--- |
-| **Host Executable** | [`MuMuNxService.exe`](file:///D:/Program%20Files/Netease/MuMu%20Player%2012/nx_main/MuMuNxService.exe) | Background service launched by `MuMuNxMain.exe` |
-| **Installation Path** | `<MUMU_DIR>\nx_main\MuMuNxService.exe` | Default `D:\Program Files\Netease\MuMu Player 12\nx_main\` |
+| **Host Executable** | `MuMuNxService.exe` | Background service launched by `MuMuNxMain.exe` |
+| **Installation Path** | `<MUMU_DIR>\nx_main\MuMuNxService.exe` | `<MUMU_DIR>` is the [selected installation folder](MUMU_OPTIMIZATION_GUIDE.md#select-your-instance) |
 | **Window Class** | `Qt5156QWindowToolSaveBits` | Qt5 tool window with saved bits backing store |
 | **Internal C++ Classes** | `NxServiceWindow`, `NxServiceView` | Discovered via RTTI symbols in `MuMuNxService.exe` |
 | **Presenter Class** | `NxServicePresenterImpl` | Controls message polling, download callbacks, and rendering |
@@ -88,30 +88,29 @@ Inspection of strings in `MuMuNxService.exe` revealed that the banner checks the
 
 ---
 
-## 4. Multi-Layered Neutralization Guide
+## 4. Manage desktop banners
 
-### Layer 1: Immediate Process Termination
-To instantly dismiss an active banner without closing your running Android 15 instance:
+### Dismiss the current banner
+
+First [select the intended installation](MUMU_OPTIMIZATION_GUIDE.md#select-your-instance). In the same PowerShell session, use the resolved folder to target the matching service.
+
 ```powershell
-Stop-Process -Name MuMuNxService -Force
-```
-*(The emulator VM `MuMuNxDevice.exe` runs independently and is unaffected).*
-
-### Layer 2: Automated Debloater Integration
-[`mumu_debloater.ps1`](file:///F:/projects/personal/mumu/mumu_debloater.ps1) automatically purges `ProgramAds\advertisement`, locks `programAds.json`, and terminates `MuMuNxService`.
-
-### Layer 3: Host-Level Ad Cache Lockdown
-Prevent `aria2.exe` from writing new image assets to disk:
-```powershell
-$adDir = "$env:APPDATA\Netease\MuMuPlayer\data\ProgramAds"
-if (Test-Path $adDir) {
-    Remove-Item -Recurse -Force "$adDir\*"
-    icacls "$adDir\advertisement" /deny Everyone:(OI)(CI)(W,D)
-}
+$servicePath = Join-Path $install.InstallDir 'nx_main\MuMuNxService.exe'
+Get-Process -Name MuMuNxService -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -eq $servicePath } |
+    Stop-Process -Force
 ```
 
-### Layer 4: Windows Host DNS Sinkhole
-Add the ad delivery and asset endpoints to your Windows host hosts file (`C:\Windows\System32\drivers\etc\hosts`) in addition to the guest Android hosts:
+### Clear the cached banners
+
+[`mumu_debloater.ps1`](mumu_debloater.ps1) clears the contents of `%APPDATA%\Netease\MuMuPlayer\data\ProgramAds\advertisement`, resets `programAds.json` if present and marks it read-only. It also tries to stop the banner process from the selected installation. The cache belongs to the Windows user and may be shared across instances.
+
+Review [the Android and Windows changes](MUMU_OPTIMIZATION_GUIDE.md#run-the-debloater) before running the debloater. It leaves directory permissions unchanged.
+
+### Optional Windows hosts entries
+
+The debloater updates Android's hosts file. To block these domains across Windows as well, add the following entries to `%SystemRoot%\System32\drivers\etc\hosts`.
+
 ```text
 # NetEase MuMu Windows Host Ad Blocking
 0.0.0.0 api.mumu.nie.netease.com

@@ -11,24 +11,42 @@
 
 ## 项目概述
 
-本项目深入剖析网易 **MuMu 模拟器 12** 的 **Android 15** 引擎底层架构，系统性记录了预装臃肿软件、后台广告组件、宿主机扫描与网络遥测行为，并提供了一整套全自动化的去广告、千兆网桥调优及官方 **Lawnchair 15** 桌面替换方案。
+本项目深入剖析网易 **MuMu 模拟器 12** 的 **Android 15** 引擎底层架构，系统性记录了预装臃肿软件、后台广告组件、宿主机扫描与网络遥测行为，并提供了一整套全自动化的去广告、网桥配置及官方 **Lawnchair 15** 桌面替换方案。
 
 彻底解决替换桌面后开机卡在“正在启动手机...”的冷启动死循环问题。
 
-### 脚本前置条件与结果校验
+### 选择安装目录和实例
 
-所有脚本兼容 Windows PowerShell 5.1 和 PowerShell 7。请将 `mumu_common.ps1` 与脚本放在同一目录；安装位置不是默认的 `C:\Program Files\Netease\MuMu Player 12` 时，请传入 `-MumuInstallDir`。`-VmIndex` 指定 Android 15 实例。脚本会检查实例身份及连接，不猜测 ADB 端口，也不会将网桥实例回退到 NAT。
+在仓库根目录打开 Windows PowerShell 5.1 或 PowerShell 7。请将 `mumu_common.ps1` 与其他脚本放在同一目录。把 `VmIndex` 改为目标 Android 15 实例的编号（默认为 `1`）。每次打开新会话时，请先运行以下命令，核对安装路径与实例信息。
+
+```powershell
+. .\mumu_common.ps1
+$install = Resolve-MumuInstallation
+$install | Format-List
+$vm = @{ MumuInstallDir = $install.InstallDir; VmIndex = 1 }
+& $install.CliPath info -v $vm.VmIndex
+```
+
+脚本优先使用 `-MumuInstallDir`，其次使用环境变量 `MUMU_INSTALL_DIR`。两者都未指定时，脚本会检查 Windows 注册表中的卸载信息和标准 Program Files 目录。如果找不到可用的安装目录，或找到多个目录，请将上面的 `$install = ...` 一行替换为以下命令，手动输入包含 `nx_main` 的目录。指定的路径无效时，脚本会停止。
+
+```powershell
+$install = Resolve-MumuInstallation -MumuInstallDir (Read-Host 'MuMu 安装目录')
+```
+
+### 操作前的准备
 
 运行去广告脚本**之前**，请先安装 HeliBoard（`helium314.keyboard/.latin.LatinIME`）。脚本会先检查、启用并设为默认输入法，再停用软件包。如果激活失败，Sogou 保持启用，并停止软件包、hosts 和 Windows 清理操作。只有去广告脚本会自动启动尚未运行的实例，启动超过 75 秒即报错；安装 APK、替换或还原桌面前，请自行启动实例。需要特权的脚本还会校验 root 权限。
 
 替换桌面要求 PATH 中有 Java、本地存在 `uber-apk-signer.jar`，以及**已完成平台重签名**的 `Lawnchair.15.0.0.Beta.3.0-aligned-signed.apk`。请按照[优化指南](MUMU_OPTIMIZATION_GUIDE.md)下载并重签名。脚本会在连接模拟器之前，对照 `platform.x509.pem` 校验证书，不会自动重签名，也不会使用原始上游 APK 作为备用文件。
 
-```powershell
-.\replace_lawnchair.ps1 -VmIndex 1 -MumuInstallDir "C:\Program Files\Netease\MuMu Player 12" `
-    -SignedApkPath ".\Lawnchair.15.0.0.Beta.3.0-aligned-signed.apk" -SignerJarPath ".\uber-apk-signer.jar"
-.\mumu_debloater.ps1 -VmIndex 1 -MumuInstallDir "C:\Program Files\Netease\MuMu Player 12"
-.\restore_lawnchair.ps1 -VmIndex 1 -MumuInstallDir "C:\Program Files\Netease\MuMu Player 12"
-```
+在同一个 PowerShell 会话中按需选择一条命令。还原桌面会清除桌面设置和布局。
+
+| 操作 | 命令 |
+| --- | --- |
+| 选择并安装 APK | `.\install_apk.ps1 @vm` |
+| 安装 HeliBoard 并备份自定义 hosts 条目后去广告 | `.\mumu_debloater.ps1 @vm` |
+| 安装重签名后的桌面 | `.\replace_lawnchair.ps1 @vm` |
+| 还原原厂桌面 | `.\restore_lawnchair.ps1 @vm` |
 
 原桌面按实例备份到 `backup/vm-<index>/Lawnchair_mumu_original.apk`；旧的共享备份仅允许用于实例 1 的还原。上传的 APK 和 hosts 文件都会校验哈希。还原脚本会在卸载之前确认原厂 APK 或备份可用，先解除挂载再移除模块，并在还原后清除桌面设置和布局。脚本不会自动修复旧的 scratch 分区损坏。桌面操作最多等待 90 秒确认 Android/PackageManager 就绪，再等待 30 秒确认 HOME 角色及桌面进程。任何必要步骤失败都会停止后续操作并返回退出码 `1`；已完成的步骤不会自动回滚。APK 安装同时要求 ADB 退出码为 `0` 且输出 `Success`。取消文件选择返回 `0`；批处理入口保留安装脚本的退出码，并支持含空格、`&` 和 `!` 的文件名。
 
@@ -48,7 +66,7 @@ pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\run.ps1
 | **MuMu 内核版本** | `6.8.1.0` (MuMu 6.0 体系) | 基于 Qt5 + Chromium Embedded Framework (CEF) 构建的 Windows 客户端 |
 | **Android 版本** | **Android 15** (`vanillaicecream`, API 级别 35) | 6.1.90-perf+ 内核，x86_64 纯 64 位原生架构 |
 | **底层虚拟化引擎** | VirtualBox 7.2.4 (网易定制版: `nemu-vbox7`) | 由 `nemu-vboxmanager.dll` 管理的无头（Headless）虚拟机后端 |
-| **模拟器安装路径** | `<MUMU_DIR>`（默认为 `C:\Program Files\Netease\MuMu Player 12\`） | Android 15 相关运行时组件位于 `nx_device\15.0\` |
+| **模拟器安装路径** | `<MUMU_DIR>`（`$install.InstallDir`） | Android 15 相关运行时组件位于 `nx_device\15.0\` |
 | **虚拟机镜像目录** | `<MUMU_DIR>\vms\MuMuPlayer-15.0-<VM_INDEX>\` | 包含 `data.vdi` (用户数据), `system.vdi` (系统只读底包), `system-diff.vdi` |
 | **Root 方案** | 原生 KernelSU (`me.weishu.kernelsu`) & Magisk | 系统分区通过 overlayfs 挂载实现可写 (`/mnt/scratch/upperdir`) |
 
@@ -56,60 +74,21 @@ pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\run.ps1
 
 ## 2. MuMu CLI 与 ADB 连接机制
 
-MuMu 模拟器 12 自带功能完备的命令行工具：
-```text
-<MUMU_DIR>\nx_main\mumu-cli.exe
-# 默认路径：C:\Program Files\Netease\MuMu Player 12\nx_main\mumu-cli.exe
-```
+沿用上文的 `$install` 和 `@vm`。脚本会检查 `nx_main\mumu-cli.exe`，优先使用 `nx_device\15.0\shell\adb.exe`，找不到时再检查 `shell\adb.exe`。检查 ADB 前请先启动实例。
 
-### 常用 CLI 命令
 ```powershell
-# 列出所有虚拟机实例、安卓版本、运行状态及分配的 ADB 端口
-.\mumu-cli.exe info -v all
-
-# 启动或重启指定虚拟机（如实例 1 = Android 15）
-.\mumu-cli.exe control -v 1 launch
-.\mumu-cli.exe control -v 1 restart
-
-# 导出指定实例的所有硬件、渲染器与网络配置
-.\mumu-cli.exe setting -v 1 -a
-
-# 从 Windows 主机向模拟器静默安装 APK
-.\mumu-cli.exe control -v 1 app install -apk "C:\Path\To\file.apk"
+& $install.CliPath info -v all
+& $install.CliPath setting -v $vm.VmIndex -a
+$connection = New-MumuConnection @vm
+& $connection.AdbPath -s $connection.Device get-state
 ```
 
-### 动态 ADB 端口分配与网络模式 (NAT vs. 网桥)
+如需手动启动实例，可运行 `& $install.CliPath control -v $vm.VmIndex launch`。重启时将 `launch` 换成 `restart`。
 
-#### 模式 1：NAT 模式（默认）
-* **端口映射**：VirtualBox 在用户态创建本地端口转发规则（`127.0.0.1:<分配的端口>` -> 虚拟机 `5555` 端口）。请查询所选实例，`16416` 仅为示例。
-* **性能瓶颈**：由于依赖用户态 *Slirp* 软件套接字转发，存在极高的 CPU 上下文切换开销与较小的固定 TCP 窗口，网络吞吐量通常被限制在 **30–80 Mbps**。
-* **ADB 连接命令**：
-  ```powershell
-  $vmInfo = & "<MUMU_DIR>\nx_main\mumu-cli.exe" info -v 1 | ConvertFrom-Json
-  & "<MUMU_DIR>\nx_device\15.0\shell\adb.exe" connect "127.0.0.1:$($vmInfo.adb_port)"
-  ```
+脚本读取安装目录下的 `vms\MuMuPlayer-15.0-<VM_INDEX>\configs\customer_config.json`，根据实例的网络模式选择连接方式。
 
-#### 模式 2：网桥直连模式（推荐：跑满千兆 1 Gbps）
-* **实现原理**：通过网易定制的 NDIS 过滤驱动（`nemu_net_bridge`），使虚拟机直接绑定到宿主机的物理网卡（二层数据链路层）。
-* **网络接口**：物理宿主机网卡（如 Gigabit Ethernet 或 Wi-Fi）。
-* **DHCP 与独立 IP**：
-  * 虚拟机作为局域网内的独立物理设备存在，直接向家庭路由器申请独立内网 IP。
-  * **内网租约**：由路由器动态分配（如 `192.168.1.x` / `10.0.0.x`）。
-  * **MAC 地址**：每个实例生成固定硬件 MAC（记录在 `<MUMU_DIR>\vms\MuMuPlayer-15.0-<VM_INDEX>\macaddress` 中）。
-* **吞吐与延迟**：彻底消除用户态 NAT 内存拷贝，跑满内网千兆（高达 1,000 Mbps），外网延迟低至 ~3.7 ms。
-* **网桥模式下的 ADB 连接**：
-  ```powershell
-  & "<MUMU_DIR>\nx_device\15.0\shell\adb.exe" connect <VM_LAN_IP>:5555
-  & "<MUMU_DIR>\nx_device\15.0\shell\adb.exe" -s <VM_LAN_IP>:5555 root
-  ```
-  *(注：开启网桥模式后，VirtualBox 会停用 `127.0.0.1:16416` 的 NAT 映射，请始终直连虚拟机的内网 IP)。*
-
-#### 本仓库脚本中的动态自动探测
-仓库中的 PowerShell 自动化脚本已集成双模式自适应逻辑：
-1. 自动解析 `customer_config.json` 检查 `network_bridge_opened` 是否开启。
-2. 自动读取 `vms\MuMuPlayer-15.0-<VM_INDEX>\macaddress` 提取目标 MAC 地址。
-3. 根据 `network_current_bridge_card` 精确匹配 Windows 网卡，检查该网卡的邻居表，并用异步 .NET ping 探测其 IPv4 子网，最多 30 秒；兼容 PowerShell 5.1 和 7。
-4. NAT 模式仅使用 `mumu-cli info -v <index>` 返回的 `adb_port`。缺少端口、网卡或 MAC 匹配不唯一、网桥 IP 未找到均报错，不会从网桥回退到 NAT。四个脚本共用此逻辑。
+- **NAT 模式**使用 `127.0.0.1` 和目标实例返回的 `adb_port`。
+- **网桥模式**使用实例的局域网 IP 和端口 `5555`。脚本读取实例的 `macaddress`，在指定网卡的邻居表中匹配 MAC 地址，必要时探测该网卡的 IPv4 子网，最长等待 30 秒。找不到唯一匹配项时会停止连接。详见[网桥设置](MUMU_OPTIMIZATION_GUIDE.md#configure-bridge-mode)。
 
 ---
 
@@ -153,89 +132,37 @@ MuMu 模拟器 12 自带功能完备的命令行工具：
    * 宿主机后台进程：`"<MUMU_DIR>\nx_main\MuMuNxService.exe"`。
    * 由 `MuMuNxMain.exe` 静默调起，定时向 `api.mumu.nie.netease.com` 发送轮询请求拉取广告信息，并调用内置 `aria2.exe` 下载横幅图片到 `%APPDATA%\Netease\MuMuPlayer\data\ProgramAds\advertisement\`。
    * 通过 Qt5 渲染置顶无边框工具窗口 (`NxServiceWindow`, `WS_EX_TOPMOST`) 常驻桌面右下角。
-   * *处置方案*：
-     ```powershell
-     # 立即关闭弹出的横幅
-     Stop-Process -Name "MuMuNxService" -Force
-     # 锁定广告缓存目录防止写入
-     icacls "$env:APPDATA\Netease\MuMuPlayer\data\ProgramAds\advertisement" /deny Everyone:(OI)(CI)(W,D)
-     ```
+   * 去广告脚本会尝试停止所选安装目录中的 `MuMuNxService.exe`，并清理当前用户的广告缓存。
    * 完整逆向工程细节与通信分析参见 [DESKTOP_AD_BANNER_INVESTIGATION.md](DESKTOP_AD_BANNER_INVESTIGATION.md)。
 
 ---
 
-## 4. 极速 ADB 安装流水线
+## 4. 从 Windows 安装 APK
 
-在停用 `com.mumu.store` 之后，APK 可以完全通过 ADB 原生管道高速安装：
+请先启动目标实例。安装脚本使用 `adb install -r -d -g`，会请求授予运行时权限，请仅安装来源可信的 APK。
 
-### ADB 安装的底层优势
-* `adb install -r -d -g <file.apk>` 直连 Android 内核的 `adbd`（Root 权限运行），直接驱动 AOSP 原生 `PackageManagerService`。
-* 彻底摆脱模拟器应用商店的干扰与弹窗拦截，100% 成功率。
-* 配合千兆网桥直连，大型游戏安装包（数 GB）秒级传输。
+- **PowerShell** — 运行 `.\install_apk.ps1 @vm` 打开文件选择器，或使用 `.\install_apk.ps1 @vm -ApkPath '.\app.apk'` 指定实际文件。
+- **拖放安装** — 将 APK 拖到 [`install_apk.bat`](install_apk.bat) 上，或双击该文件选择 APK。批处理使用实例 1，继承父进程的 `MUMU_INSTALL_DIR` 环境变量。`@vm` 只对显式传入它的 PowerShell 命令生效。
+- **资源管理器右键菜单** — 在仓库目录运行 [`register_context_menu.ps1`](register_context_menu.ps1)。第一条命令预览路径，第二条命令在当前用户的 `HKCU` 下注册 **Install in MuMu Player (ADB)** 菜单。
 
-### 便捷安装方式
-
-1. **Windows 右键菜单一键安装**：
-   * 在 Windows 资源管理器中右键任意 `.apk` 文件，点击 **“Install in MuMu Player (ADB)”**。
-   * 双击导入 [`register_context_menu.reg`](register_context_menu.reg) 即可注册（写入 `HKCU`，无需管理员权限）。
-2. **拖拽到脚本一键安装**：
-   * 将任意 `.apk` 文件拖拽放到 [`install_apk.bat`](install_apk.bat) 上即可静默安装。
-3. **图形化文件选择器**：
-   * 直接双击运行 [`install_apk.bat`](install_apk.bat)，若未附带参数会自动弹出 Windows 文件浏览窗口供选择。
-4. **命令行 / PowerShell 批处理**：
-   ```powershell
-   .\install_apk.ps1 "C:\Path\To\app.apk"
-   ```
-
----
-
-## 5. 输入法替换方案：HeliBoard
-
-由于搜狗输入法是唯一的内置输入法，若直接停用会导致系统缺失虚拟键盘输入法而无法打字。
-
-* **推荐替换**：[HeliBoard](https://github.com/HeliBorg/HeliBoard) (`helium314.keyboard`)，一款完全开源、Material You 风格、彻底离线且无网络权限的隐私级输入法。
-* **激活与切换命令**：
-  ```bash
-  adb shell ime enable helium314.keyboard/.latin.LatinIME
-  adb shell ime set helium314.keyboard/.latin.LatinIME
-  ```
-* **停用原装搜狗输入法**：
-  ```bash
-  adb shell am force-stop com.sohu.inputmethod.sogou.chuizi
-  adb shell pm disable-user --user 0 com.sohu.inputmethod.sogou.chuizi
-  ```
-
----
-
-## 6. DNS / Hosts 域名级黑名单
-
-将以下规则写入 Android 系统的 `/system/etc/hosts`，实现对所有网易广告与遥测域名的空路由屏蔽（`0.0.0.0`）：
-
-```text
-127.0.0.1       localhost
-::1             ip6-localhost
-
-# NetEase MuMu Telemetry & Ad Blocking
-0.0.0.0 sentry.netease.com
-0.0.0.0 zsos-api.ntes53.netease.com
-0.0.0.0 sigma-agentlog-a11xxna.proxima.nie.easebar.com
-0.0.0.0 fcount-api.webapp.easebar.com
-0.0.0.0 mumu-apk.fp.ps.netease.com
-0.0.0.0 active.mumu.163.com
-0.0.0.0 stat.nie.netease.com
-0.0.0.0 gvod.nie.netease.com
-0.0.0.0 adl.netease.com
-0.0.0.0 crash.nie.netease.com
-0.0.0.0 api.mumu.netease.com
-0.0.0.0 api-pro.mumu.163.com
-0.0.0.0 api.mumu.nie.netease.com
-0.0.0.0 event.sc.gearupportal.com
-0.0.0.0 oaid.wps.cn
-0.0.0.0 log.immomo.com
-0.0.0.0 track.tenjin.io
-0.0.0.0 adash.man.aliyuncs.com
-0.0.0.0 sensorsdata.analytics.netease.com
+```powershell
+.\register_context_menu.ps1 @vm -WhatIf
+.\register_context_menu.ps1 @vm
 ```
+
+菜单会保存安装脚本的绝对路径、MuMu 安装目录和实例编号。迁移旧菜单、移动仓库或模拟器目录、切换实例时，请重新注册。导入 [`unregister_context_menu.reg`](unregister_context_menu.reg) 可移除菜单。
+
+---
+
+## 5. 去广告前安装 HeliBoard
+
+下载 [HeliBoard](https://github.com/HeliBorg/HeliBoard/releases)，使用 `.\install_apk.ps1 @vm` 安装。去广告脚本会先启用 `helium314.keyboard/.latin.LatinIME` 并确认其已设为默认输入法，再停用搜狗输入法。如果校验失败，请检查实例编号和输入法安装状态。
+
+---
+
+## 6. Android hosts 文件
+
+脚本会用仓库中的[屏蔽列表](hosts)**覆盖** `/system/etc/hosts` 并校验哈希。请提前备份自定义条目。Windows 端的缓存和配置变更会影响当前用户的多个实例，详见[去广告操作清单](MUMU_OPTIMIZATION_GUIDE.md#run-the-debloater)。
 
 ---
 
@@ -269,7 +196,7 @@ MuMu 模拟器 12 自带功能完备的命令行工具：
 
 按照优化指南完成平台重签名后，再运行替换脚本。请使用签名工具生成的 `-aligned-signed.apk` 文件：
 ```powershell
-.\replace_lawnchair.ps1 -VmIndex 1 -SignedApkPath ".\Lawnchair.15.0.0.Beta.3.0-aligned-signed.apk"
+.\replace_lawnchair.ps1 @vm -SignedApkPath ".\Lawnchair.15.0.0.Beta.3.0-aligned-signed.apk"
 ```
 
 **替换后的效果**：
@@ -302,11 +229,11 @@ MuMu 模拟器 12 自带功能完备的命令行工具：
 * [`replace_lawnchair.ps1`](replace_lawnchair.ps1)：全自动脚本，基于 KernelSU `post-fs-data.d` 挂载官方签名版 Lawnchair 15 Beta 3。
 * [`restore_lawnchair.ps1`](restore_lawnchair.ps1)：验证原厂 APK 或备份后解除挂载并移除模块，恢复出厂桌面；会清除桌面设置和布局。
 * [`mumu_debloater.ps1`](mumu_debloater.ps1)：一键去广告脚本，停用网易内置遥测、应用中心、加速器及宿主机扫描器。
-* [`mumu_common.ps1`](mumu_common.ps1)：共享的实例解析、外部命令检查、哈希/签名验证及输入法/桌面就绪检查。
+* [`mumu_common.ps1`](mumu_common.ps1)：共享的安装路径与实例解析、外部命令检查、哈希/签名验证及输入法/桌面就绪检查。
 * [`tests/run.ps1`](tests/run.ps1)：使用假的 CLI、ADB 和 Java 进程，在两种 PowerShell 环境下运行隔离回归检查。
 * [`install_apk.ps1`](install_apk.ps1)：极速 ADB 应用安装脚本，支持图形化选择器与网桥智能路由。
 * [`install_apk.bat`](install_apk.bat)：Windows 批处理拖拽安装入口。
-* [`register_context_menu.reg`](register_context_menu.reg)：向 Windows 资源管理器添加“右键安装到 MuMu”上下文菜单。
+* [`register_context_menu.ps1`](register_context_menu.ps1)：向 Windows 资源管理器添加“右键安装到 MuMu”上下文菜单。
 * [`unregister_context_menu.reg`](unregister_context_menu.reg)：移除 Windows 右键安装菜单。
 * [`hosts`](hosts)：内置去广告与遥测域名的 Android Hosts 屏蔽清单。
 * [`LICENSE`](LICENSE)：MIT 开源许可证。

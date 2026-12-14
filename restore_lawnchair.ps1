@@ -1,7 +1,7 @@
 # Restore the factory launcher only after confirming a usable source exists.
 param(
     [ValidateRange(0,2147483647)][int]$VmIndex = 1,
-    [string]$MumuInstallDir = 'D:\Program Files\Netease\MuMu Player 12'
+    [ValidateNotNullOrEmpty()][string]$MumuInstallDir
 )
 $ErrorActionPreference = 'Stop'
 try {

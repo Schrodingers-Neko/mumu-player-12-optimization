@@ -8,7 +8,7 @@ $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('mumu-regression-' + [guid]::N
 $savedPath = $env:PATH
 $savedAppData = $env:APPDATA
 $savedTestEnv = @{}
-foreach ($key in @('MUMU_TEST_ROOT', 'MUMU_TEST_SCENARIO', 'MUMU_TEST_DEVICE', 'MUMU_TEST_WRAPPER_EXIT')) { $savedTestEnv[$key] = [Environment]::GetEnvironmentVariable($key) }
+foreach ($key in @('MUMU_INSTALL_DIR', 'MUMU_TEST_ROOT', 'MUMU_TEST_SCENARIO', 'MUMU_TEST_DEVICE', 'MUMU_TEST_WRAPPER_EXIT')) { $savedTestEnv[$key] = [Environment]::GetEnvironmentVariable($key) }
 $script:passed = 0
 $script:failures = @()
 
@@ -30,7 +30,7 @@ function New-TestCase {
     $caseRepo = Join-Path $caseDir 'repo'
     $installDir = Join-Path $caseDir 'install'
     foreach ($dir in @($caseDir, $caseRepo, (Join-Path $installDir 'nx_main'), (Join-Path $installDir 'nx_device\15.0\shell'), (Join-Path $installDir 'vms\MuMuPlayer-15.0-1\configs'))) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    foreach ($name in @('mumu_common.ps1', 'install_apk.ps1', 'install_apk.bat', 'replace_lawnchair.ps1', 'restore_lawnchair.ps1', 'mumu_debloater.ps1', 'platform.x509.pem', 'hosts')) { Copy-Item -LiteralPath (Join-Path $repo $name) -Destination $caseRepo }
+    foreach ($name in @('mumu_common.ps1', 'install_apk.ps1', 'install_apk.bat', 'register_context_menu.ps1', 'replace_lawnchair.ps1', 'restore_lawnchair.ps1', 'mumu_debloater.ps1', 'platform.x509.pem', 'hosts')) { Copy-Item -LiteralPath (Join-Path $repo $name) -Destination $caseRepo }
     Copy-Item -LiteralPath $fakeExe -Destination (Join-Path $installDir 'nx_main\mumu-cli.exe')
     Copy-Item -LiteralPath $fakeExe -Destination (Join-Path $installDir 'nx_device\15.0\shell\adb.exe')
     [IO.File]::WriteAllText((Join-Path $installDir 'vms\MuMuPlayer-15.0-1\configs\customer_config.json'), '{"customer":{"network_bridge_opened":false}}')
@@ -57,6 +57,7 @@ function Add-TestBackup {
 }
 
 try {
+    $env:MUMU_INSTALL_DIR = $null
     New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
     $fakeBin = Join-Path $testRoot 'bin'
     New-Item -ItemType Directory -Path $fakeBin | Out-Null
@@ -94,6 +95,74 @@ try {
         $case = New-TestCase
         Assert-Throws { Invoke-MumuNative $fakeExe @('sleep') -TimeoutSeconds 1 } 'timed out'
         Assert-True ((Invoke-MumuNative $fakeExe @('sleep') -TimeoutSeconds 1 -AllowFailure).ExitCode -eq 124) 'Expected timeout cannot be retried.'
+    }
+    Run-Test 'auto-detection accepts localized registry entries and ignores stale and duplicate paths' {
+        $case = New-TestCase
+        function Get-ItemProperty {
+            param($Path, $ErrorAction)
+            [pscustomobject]@{ DisplayName='MuMu'; InstallLocation=(Join-Path $case.Root 'missing') }
+            [pscustomobject]@{ DisplayName='MuMu Player'; InstallLocation=('"' + $case.Install + '\"') }
+            [pscustomobject]@{ PSChildName='MuMuPlayer'; InstallLocation=$case.Install }
+        }
+        $savedRoots = $env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}
+        try {
+            $env:ProgramW6432 = $env:ProgramFiles = ${env:ProgramFiles(x86)} = $case.Root
+            $connection = New-MumuConnection
+            Assert-True ($connection.InstallDir -eq $case.Install -and $connection.AdbPath -eq $case.Adb) 'Registry detection failed.'
+        } finally { $env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)} = $savedRoots }
+    }
+    Run-Test 'Program Files fallback finds an unregistered installation' {
+        $case = New-TestCase
+        function Get-ItemProperty { param($Path, $ErrorAction) }
+        $base = Join-Path $case.Root 'Program Files'
+        $dir = Join-Path $base 'Netease\MuMu Player 12'
+        New-Item -ItemType Directory -Path (Split-Path $dir -Parent) -Force | Out-Null
+        Copy-Item -LiteralPath $case.Install -Destination $dir -Recurse
+        $savedRoots = $env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}
+        try {
+            $env:ProgramW6432 = $env:ProgramFiles = ${env:ProgramFiles(x86)} = $base
+            Assert-True ((Resolve-MumuInstallation).InstallDir -eq $dir) 'Program Files fallback failed.'
+        } finally { $env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)} = $savedRoots }
+    }
+    Run-Test 'missing or ambiguous installations never launch an executable' {
+        $first = New-TestCase
+        $second = New-TestCase
+        function Get-MumuInstallCandidates { $first.Install; $second.Install }
+        Assert-Throws { New-MumuConnection -VmIndex 1 } 'Multiple MuMu installations.*-MumuInstallDir'
+        function Get-MumuInstallCandidates { $second.Repo }
+        Assert-Throws { New-MumuConnection -VmIndex 1 } 'not found.*-MumuInstallDir'
+        Assert-True ((Read-Calls $second) -eq '') 'Started a process before resolving an installation.'
+    }
+    Run-Test 'explicit path wins over environment and supports spaces and brackets' {
+        $case = New-TestCase
+        $dir = Join-Path $case.Root 'MuMu [15] & Apps!'
+        Rename-Item -LiteralPath $case.Install -NewName 'MuMu [15] & Apps!'
+        function Get-MumuInstallCandidates { throw 'Unexpected fallback' }
+        try {
+            $env:MUMU_INSTALL_DIR = $case.Repo
+            Assert-True ((Resolve-MumuInstallation "$dir\").InstallDir -eq $dir) 'Explicit path ignored.'
+            Assert-Throws { Resolve-MumuInstallation } 'Executable not found'
+            $env:MUMU_INSTALL_DIR = $dir
+            Assert-Throws { Resolve-MumuInstallation $case.Install } 'Invalid MuMu directory'
+            $result = Invoke-MumuNative $hostExe @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $case.Repo 'install_apk.ps1'), $case.App)
+            Assert-True ($result.StdOut -match 'SUCCESS: APK') 'Environment override ignored by installer.'
+        } finally { $env:MUMU_INSTALL_DIR = $null }
+    }
+    Run-Test 'legacy shell ADB is accepted when the Android 15 copy is absent' {
+        $case = New-TestCase
+        $shell = Join-Path $case.Install 'shell'
+        New-Item -ItemType Directory -Path $shell | Out-Null
+        Move-Item -LiteralPath $case.Adb -Destination $shell
+        Assert-True ((New-MumuConnection $case.Install 1).AdbPath -eq (Join-Path $shell 'adb.exe')) 'Legacy ADB was not used.'
+    }
+    Run-Test 'Explorer registration uses the current checkout, selected installation, icon and VM' {
+        $case = New-TestCase
+        $icon = Join-Path $case.Install 'nx_main\MuMuNxMain.ico'
+        [IO.File]::WriteAllText($icon, 'fixture')
+        $preview = Invoke-EntryPoint $case 'register_context_menu.ps1' @('-VmIndex', '7', '-WhatIf')
+        $expected = '-File "{0}" -MumuInstallDir "{1}" -VmIndex 7 -ApkPath "%1"' -f (Join-Path $case.Repo 'install_apk.ps1'), $case.Install
+        Assert-True ($preview.ExitCode -eq 0 -and $preview.StdOut.Contains($expected) -and $preview.StdOut.Contains($icon)) $preview.Output
+        Assert-True ((Read-Calls $case) -eq '') 'Registration contacted the emulator.'
     }
     Run-Test 'NAT uses the queried port and root is verified' {
         $case = New-TestCase

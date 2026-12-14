@@ -2,7 +2,7 @@
 param(
     [Parameter(Position=0)][string]$ApkPath,
     [ValidateRange(0,2147483647)][int]$VmIndex = 1,
-    [string]$MumuInstallDir = 'D:\Program Files\Netease\MuMu Player 12'
+    [ValidateNotNullOrEmpty()][string]$MumuInstallDir
 )
 $ErrorActionPreference = 'Stop'
 try {

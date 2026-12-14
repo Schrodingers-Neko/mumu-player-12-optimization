@@ -113,14 +113,60 @@ function Find-MumuBridgeIp {
     throw "Bridge discovery failed for MAC $Mac after probing the configured adapter. NAT fallback is disabled."
 }
 
-function New-MumuConnection {
-    param([string]$MumuInstallDir, [ValidateRange(0,2147483647)][int]$VmIndex, [switch]$Launch, [switch]$Root, [int]$StartupTimeoutSeconds = 75, [int]$RootTimeoutSeconds = 15)
-    $cli = Join-Path $MumuInstallDir 'nx_main\mumu-cli.exe'
-    $adb = Join-Path $MumuInstallDir 'nx_device\15.0\shell\adb.exe'
-    if (-not (Test-Path -LiteralPath $adb -PathType Leaf)) { $adb = Join-Path $MumuInstallDir 'shell\adb.exe' }
-    foreach ($executable in @($cli, $adb)) {
-        if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) { throw "Executable not found: $executable" }
+function Get-MumuInstallCandidates {
+    # Localized display names vary. Only use installation directories, never uninstall commands.
+    $uninstallKeys = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    Get-ItemProperty -Path $uninstallKeys -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -like '*MuMu*' -or $_.PSChildName -like 'MuMuPlayer*' } |
+        ForEach-Object {
+            $dir = ([string]$_.InstallLocation).Trim().Trim('"')
+            if ($dir -match '^[A-Za-z]:[\\/]') { $dir }
+        }
+
+    foreach ($base in @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if ($base) { Join-Path $base 'Netease\MuMu Player 12' }
     }
+}
+
+function Resolve-MumuInstallation {
+    param([string]$MumuInstallDir)
+
+    if (-not $MumuInstallDir) { $MumuInstallDir = $env:MUMU_INSTALL_DIR }
+    $candidates = if ($MumuInstallDir) { $MumuInstallDir } else { Get-MumuInstallCandidates }
+    $found = @{}
+    foreach ($candidate in $candidates) {
+        $folder = Get-Item -LiteralPath $candidate -ErrorAction SilentlyContinue
+        if (-not $folder -or -not $folder.PSIsContainer -or $folder.PSProvider.Name -ne 'FileSystem') {
+            if ($MumuInstallDir) { throw "Invalid MuMu directory: $candidate. Check -MumuInstallDir or MUMU_INSTALL_DIR." }
+            continue
+        }
+        $dir = $folder.FullName.TrimEnd('\')
+        if ($found.ContainsKey($dir)) { continue }
+        $cli = Join-Path $dir 'nx_main\mumu-cli.exe'
+        $adb = Join-Path $dir 'nx_device\15.0\shell\adb.exe'
+        if (-not (Test-Path -LiteralPath $adb -PathType Leaf)) { $adb = Join-Path $dir 'shell\adb.exe' }
+        $missing = @($cli, $adb | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+        if ($missing.Count) {
+            if ($MumuInstallDir) { throw "Executable not found: $($missing -join ', '). Check -MumuInstallDir or MUMU_INSTALL_DIR." }
+            continue
+        }
+        $found[$dir] = [pscustomobject]@{ InstallDir = $dir; CliPath = $cli; AdbPath = $adb }
+    }
+
+    if ($found.Count -eq 0) { throw 'MuMu CLI and ADB not found. Pass -MumuInstallDir or set MUMU_INSTALL_DIR to the MuMu installation folder.' }
+    if ($found.Count -gt 1) { throw "Multiple MuMu installations found: $($found.Keys -join ', '). Select one with -MumuInstallDir or MUMU_INSTALL_DIR." }
+    return $found.Values | Select-Object -First 1
+}
+
+function New-MumuConnection {
+    param([string]$MumuInstallDir, [ValidateRange(0,2147483647)][int]$VmIndex = 1, [switch]$Launch, [switch]$Root, [int]$StartupTimeoutSeconds = 75, [int]$RootTimeoutSeconds = 15)
+    $installation = Resolve-MumuInstallation -MumuInstallDir $MumuInstallDir
+    $cli = $installation.CliPath
+    $adb = $installation.AdbPath
     $info = Get-MumuVmInfo $cli $VmIndex
     if ([string]$info.is_android_started -ne 'True') {
         if (-not $Launch) { throw "VM $VmIndex is not running. Start it in MuMu first." }
@@ -133,7 +179,7 @@ function New-MumuConnection {
         }
         if ([string]$info.is_android_started -ne 'True') { throw "VM $VmIndex did not start within $StartupTimeoutSeconds seconds." }
     }
-    $vmDir = Join-Path $MumuInstallDir "vms\MuMuPlayer-15.0-$VmIndex"
+    $vmDir = Join-Path $installation.InstallDir "vms\MuMuPlayer-15.0-$VmIndex"
     $configPath = Join-Path $vmDir 'configs\customer_config.json'
     if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { throw "VM network configuration not found: $configPath" }
     $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json -ErrorAction Stop
@@ -150,7 +196,7 @@ function New-MumuConnection {
         if (-not [int]::TryParse([string]$info.adb_port, [ref]$port) -or $port -lt 1 -or $port -gt 65535) { throw "VM $VmIndex has no valid allocated ADB port." }
         $device = "127.0.0.1:$port"
     }
-    $connection = [pscustomobject]@{ AdbPath = $adb; Device = $device; VmIndex = $VmIndex }
+    $connection = [pscustomobject]@{ InstallDir = $installation.InstallDir; AdbPath = $adb; Device = $device; VmIndex = $VmIndex }
     Write-Host "Connecting to VM $VmIndex at $device..."
     Invoke-MumuNative $adb @('connect', $device) | Out-Null
     $state = Invoke-MumuNative $adb @('-s', $device, 'get-state')

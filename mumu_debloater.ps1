@@ -1,7 +1,7 @@
 # Disable MuMu adware only after verifying a working replacement keyboard.
 param(
     [ValidateRange(0,2147483647)][int]$VmIndex = 1,
-    [string]$MumuInstallDir = 'D:\Program Files\Netease\MuMu Player 12'
+    [ValidateNotNullOrEmpty()][string]$MumuInstallDir
 )
 $ErrorActionPreference = 'Stop'
 try {
@@ -57,7 +57,8 @@ try {
             Set-ItemProperty -LiteralPath $path -Name IsReadOnly -Value $true
         }
     }
-    Get-Process -Name 'MuMuNxService' -ErrorAction SilentlyContinue | ForEach-Object {
+    $servicePath = Join-Path $connection.InstallDir 'nx_main\MuMuNxService.exe'
+    Get-Process -Name 'MuMuNxService' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $servicePath } | ForEach-Object {
         try { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {}
     }
     Write-Host 'Debloating completed; keyboard, package state and blocklist verified.' -ForegroundColor Green

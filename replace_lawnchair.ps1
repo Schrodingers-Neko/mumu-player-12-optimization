@@ -1,7 +1,7 @@
 # Deploy an already platform-signed Lawnchair APK using an early bind mount.
 param(
     [ValidateRange(0,2147483647)][int]$VmIndex = 1,
-    [string]$MumuInstallDir = 'D:\Program Files\Netease\MuMu Player 12',
+    [ValidateNotNullOrEmpty()][string]$MumuInstallDir,
     [string]$SignedApkPath = (Join-Path $PSScriptRoot 'Lawnchair.15.0.0.Beta.3.0-aligned-signed.apk'),
     [string]$SignerJarPath = (Join-Path $PSScriptRoot 'uber-apk-signer.jar')
 )

@@ -16,20 +16,44 @@ This guide covers MuMu Player 12 on Windows with a 64-bit Android 15 guest (SDK 
 
 1. Start the target instance in MuMu and check its index in the multi-instance manager.
 2. Open Windows PowerShell 5.1 or PowerShell 7 in the repository folder. Keep [`mumu_common.ps1`](mumu_common.ps1) beside the other scripts.
-3. Edit the path and index below. Use the same PowerShell session for the rest of the guide.
+3. Set `VmIndex` below to the index you checked. Keep this PowerShell session open so the examples can reuse `@vm`.
 
 ```powershell
-$vm = @{
-    MumuInstallDir = 'C:\Program Files\Netease\MuMu Player 12'
-    VmIndex = 1
-}
-$cli = Join-Path $vm.MumuInstallDir 'nx_main\mumu-cli.exe'
-& $cli info -v $vm.VmIndex
+. .\mumu_common.ps1
+$install = Resolve-MumuInstallation
+$install | Format-List
+$vm = @{ MumuInstallDir = $install.InstallDir; VmIndex = 1 }
+& $install.CliPath info -v $vm.VmIndex
 ```
 
-Confirm that `index` matches your instance and `android_version` is `15.0`. The examples pass both settings with `@vm`. If you omit them, the scripts default to `D:\Program Files\Netease\MuMu Player 12` and instance `1`.
+Check the printed installation folder, CLI and ADB paths. Confirm that `index` matches your instance and `android_version` is `15.0`. The scripts default to instance `1`.
 
-The scripts use MuMu's bundled ADB at `nx_device\15.0\shell\adb.exe` or `shell\adb.exe`. In NAT mode they query the instance's assigned port. Only the debloater can start a stopped instance, and it waits up to 75 seconds.
+### How the scripts find MuMu
+
+1. An explicit `-MumuInstallDir` takes priority. Choose the installation folder that contains `nx_main`.
+2. Otherwise, the scripts use `MUMU_INSTALL_DIR` if set. This also works for `install_apk.bat` when launched from a process that inherits the variable.
+3. With neither override, the scripts check Windows uninstall records and the `Netease\MuMu Player 12` folder under Windows Program Files. They require `nx_main\mumu-cli.exe` and either `nx_device\15.0\shell\adb.exe` or `shell\adb.exe`.
+
+If detection finds zero or multiple installations, replace the `$install = ...` line above with the following, then rerun the setup block. Enter your actual path without surrounding quotes. An invalid override stops the script.
+
+```powershell
+$install = Resolve-MumuInstallation -MumuInstallDir (Read-Host 'MuMu installation folder')
+```
+
+To reuse the selected folder for a batch install in the same session, set `$env:MUMU_INSTALL_DIR = $install.InstallDir` and run [`install_apk.bat`](install_apk.bat). The batch file targets VM 1. For another instance, use `.\install_apk.ps1 @vm` or register the Explorer menu below.
+
+In NAT mode the scripts query the instance's assigned ADB port. Only the debloater can start a stopped instance, and it waits up to 75 seconds.
+
+### Optional Explorer menu
+
+Run [`register_context_menu.ps1`](register_context_menu.ps1) from the checkout you plan to keep. Preview the paths first, then run the second command to add **Install in MuMu Player (ADB)** to the current user's APK menu.
+
+```powershell
+.\register_context_menu.ps1 @vm -WhatIf
+.\register_context_menu.ps1 @vm
+```
+
+The menu saves the absolute installer path, MuMu folder and VM index under `HKCU`. Rerun registration if you move either folder or change instances. This also replaces an older registration. Import [`unregister_context_menu.reg`](unregister_context_menu.reg) to remove the menu.
 
 ## Install HeliBoard
 
@@ -54,7 +78,7 @@ Review what [`mumu_debloater.ps1`](mumu_debloater.ps1) changes before running it
 | --- | --- |
 | Android user 0 | Removes `com.nemu.googleinstaller` for this user with `-k` to keep its data. Disables the packages listed below if present. |
 | Android system | Copies the repository's [hosts file](hosts) to `/system/etc/hosts`, sets permissions to `0644` and verifies the SHA-256 checksum. This requires a writable system path. |
-| Windows ad cache | Clears the contents of `data\ProgramAds\advertisement` and tries to stop `MuMuNxService`. |
+| Windows ad cache | Clears the contents of `data\ProgramAds\advertisement` and tries to stop `MuMuNxService` from the selected installation. |
 | Windows configuration | Replaces `data\ProgramAds\programAds.json` and `configs\report_app_data_config.json` with `{}` and marks them read-only if they exist. |
 
 Windows paths above are relative to `%APPDATA%\Netease\MuMuPlayer`. Save copies of the two JSON files if you want to restore them later. See the [desktop banner investigation](DESKTOP_AD_BANNER_INVESTIGATION.md) for details.
@@ -107,7 +131,7 @@ Use the [certificate in this repository](platform.x509.pem). Its SHA-256 fingerp
 Run these commands in the repository folder. They create `platform.key` and `platform.p12`. If you already have files with those names, move them aside first.
 
 ```powershell
-$openssl = 'C:\Program Files\Git\usr\bin\openssl.exe'
+$openssl = Join-Path $env:ProgramFiles 'Git\usr\bin\openssl.exe'
 & $openssl pkcs8 -inform DER -nocrypt -in platform.pk8 -out platform.key
 if ($LASTEXITCODE -ne 0) { throw 'Key conversion failed.' }
 
@@ -194,7 +218,7 @@ Reopen the gallery or wallpaper picker. You can use [Material Files](https://git
 
 ## Run the regression tests
 
-The [test suite](tests/run.ps1) compiles stand-ins for MuMu CLI, ADB and Java with the Windows .NET Framework compiler. It runs without a live emulator and checks VM selection, network discovery, keyboard activation, package changes, launcher recovery and APK installation.
+The [test suite](tests/run.ps1) compiles stand-ins for MuMu CLI, ADB and Java with the Windows .NET Framework compiler. It runs without a live emulator and checks install paths, the Explorer menu preview, VM selection, network discovery, keyboard activation, package changes, launcher recovery and APK installation.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\run.ps1
